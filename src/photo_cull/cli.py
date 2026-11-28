@@ -30,12 +30,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def find_image_paths(src_path) -> list[str]:
-    img_types: list = IMG_FILE_TYPES
     image_paths: list[str] = []
     for path, _dirs, files in Path.walk(Path.absolute(src_path)):
         for file in files:
-            if Path(file).suffix.lower() in img_types:
-                image_paths.append(str((path / file).absolute()))
+            r_path = (path / file).resolve()
+            if r_path.exists() and r_path.suffix.lower() in IMG_FILE_TYPES:
+                image_paths.append(str(path / r_path.name))
+
     return image_paths
 
 

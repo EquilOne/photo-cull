@@ -1,4 +1,4 @@
-IMG_FILE_TYPES = [
+IMG_FILE_TYPES = {
     ".jpg",
     ".jpeg",
     ".jpe",
@@ -34,7 +34,7 @@ IMG_FILE_TYPES = [
     ".hdr",
     ".tga",
     ".jxl",
-]
+}
 
 # Classification sets used to derive file_type for the manifest
 # (IMG_FILE_TYPES drives the scan).
