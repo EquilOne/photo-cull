@@ -41,7 +41,7 @@ uv run photo-cull <shoot-dir> [flags]
 | `-T` / `--threshold` | Scoring threshold (float, default `0.75`) — kept for the not-yet-implemented scoring stage |
 | `-x` / `--exiftool` | Path to the exiftool binary, overriding automatic detection |
 
-Exiftool is located in this order: the `--exiftool` flag, the `PHOTO_CULL_EXIFTOOL` environment variable, the bundled copy (PyInstaller builds), then `PATH`. If none is found, PhotoCull prints an install hint to stderr and exits with code 1.
+Exiftool is located in this order: the `--exiftool` flag, the `PHOTO_CULL_EXIFTOOL` environment variable, then `PATH`. If none is found, PhotoCull prints an install hint to stderr and exits with code 1.
 
 ## Supported Formats
 
@@ -83,9 +83,9 @@ uv run ruff format           # format
 uv run ty check              # type check
 ```
 
-Ruff uses `select = ["E", "F", "I", "UP", "B", "SIM"]` with a line length of 88. Runtime `dependencies` must stay empty — dev tooling lives in `[dependency-groups] dev` only.
+Ruff uses `select = ["E", "F", "I", "UP", "B", "SIM"]` with a line length of 88. Runtime dependencies are declared in `[project] dependencies` (`numpy`, `pillow`, `rawpy` — used by the scoring stage); dev tooling lives in `[dependency-groups] dev` only.
 
-No tests, CI, or pre-commit exist yet. There is an empty `tests/` directory, but pytest is not set up — a contributor wanting to test would need to add it to `pyproject.toml` first.
+No tests, CI, or pre-commit exist yet, and pytest is not set up — a contributor wanting to test would need to add it to `pyproject.toml` first.
 
 `ty` is pre-1.0 and pinned (`>=0.0.109`) and ships breaking config changes often. Upgrade it deliberately with `uv lock --upgrade-package ty` — never a blanket `uv lock --upgrade`.
 
@@ -94,7 +94,7 @@ Project layout (`src/photo_cull/`):
 | Module | Purpose |
 | --- | --- |
 | `exiftool.py` | Binary wrapper — the only module that shells out |
-| `ingest.py` | Manifest building, `ManifestEntry` dataclass |
+| `ingest.py` | Manifest building, `ManifestEntry` dataclass, `directory_summary()` folder-tree output |
 | `cli.py` | Argparse and `main()` |
 | `constants.py` | Extension lists and `file_type` derivation |
 
