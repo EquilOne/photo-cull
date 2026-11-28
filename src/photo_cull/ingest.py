@@ -1,10 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from .constants import JPEG_EXTENSIONS, RAW_EXTENSIONS
 from .exiftool import run_exiftool_json
+
+
+class FileType(StrEnum):
+    RAW = "raw"
+    JPEG = "jpeg"
+    OTHER = "other"
+
+
+class ReviewFlag(StrEnum):
+    RNBLACK = "review_near_black"
+    RNWHITE = "review_near_white"
+
+
+class ScoreStatus(StrEnum):
+    SCORED = "scored"
+    UNSCORED = "unscored"
 
 
 @dataclass
@@ -14,21 +31,27 @@ class ManifestEntry:
     exposure: float | None
     iso: int | None
     aperture: float | None
-    file_type: str
+    file_type: FileType
+    sharpness: float | None = None
+    exposure_fit: float | None = None
+    composite_score: float | None = None
+    review_flags: ReviewFlag | None = None
+    score_status: ScoreStatus | None = None
+    unscorable_reason: str | None = None
 
     @property
     def is_scorable(self) -> bool:
         return self.file_type != "other"
 
 
-def _file_type(path: str) -> str:
+def _file_type(path: str) -> FileType:
     suffix = Path(path).suffix.lower() if "." in path else ""
     ext = f"{suffix}"
     if ext in RAW_EXTENSIONS:
-        return "raw"
+        return FileType.RAW
     if ext in JPEG_EXTENSIONS:
-        return "jpeg"
-    return "other"
+        return FileType.JPEG
+    return FileType.OTHER
 
 
 def _first(record: dict, *keys: str):
@@ -141,7 +164,7 @@ def build_manifest(paths: list[str]) -> list[ManifestEntry]:
     entries = []
     for record in records:
         path = record.get("SourceFile", "")
-        file_type: str = _file_type(path)
+        file_type: FileType = _file_type(path)
         entries.append(
             ManifestEntry(
                 path=path,
