@@ -31,20 +31,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def find_image_paths(src_path) -> list[str]:
     image_paths: list[str] = []
-    dropped_links: int = 0
     for path, _dirs, files in Path.walk(Path.absolute(src_path)):
         for file in files:
             r_path = (path / file).resolve()
             if not r_path.exists() or not r_path.is_relative_to(
                 Path.absolute(src_path).resolve()
             ):
-                dropped_links += 1
                 continue
             if r_path.suffix.lower() in IMG_FILE_TYPES:
                 image_paths.append(str(r_path))
 
-    if build_parser().parse_args().verbose:
-        print(f"Symlinks dropped: {dropped_links}")
     return list(dict.fromkeys(image_paths))
 
 
