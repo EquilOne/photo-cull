@@ -80,9 +80,9 @@ def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
     entry.preview_near_white_fraction = near_white
 
     flags: frozenset[ReviewFlag] = entry.review_flags or frozenset()
-    if near_black >= 0.50:
+    if near_black >= 0.30:
         flags = flags.union({ReviewFlag.RNBLACK})
-    if near_white >= 0.50:
+    if near_white >= 0.30:
         flags = flags.union({ReviewFlag.RNWHITE})
     entry.review_flags = flags
 
