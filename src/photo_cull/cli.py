@@ -5,7 +5,8 @@ from pathlib import Path
 
 from .constants import IMG_FILE_TYPES
 from .exiftool import ExiftoolNotFound
-from .ingest import build_manifest, directory_summary
+from .ingest import ManifestEntry, ScoreStatus, build_manifest, directory_summary
+from .scoring import score_imgs
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,6 +45,38 @@ def find_image_paths(src_path) -> list[str]:
     return list(dict.fromkeys(image_paths))
 
 
+def print_manifest_report(
+    manifest: list[ManifestEntry], src_dir, verbose=False, scored=False
+) -> None:
+    if scored:
+        print(f"Scored run manifest contains {len(manifest)} photos")
+    else:
+        print(f"Dry run manifest contains {len(manifest)} photos")
+    for line in directory_summary(manifest, src_dir):
+        print(line)
+
+    if verbose:
+        for item in manifest:
+            print(
+                f"Name: {Path(item.path).name}\n"
+                f"File type: {item.file_type}\n"
+                f"Capture time: {item.capture_time}\n"
+                f"Exposure: {item.exposure}\n"
+                f"ISO: {item.iso}\n"
+                f"Aperature: {item.aperture}"
+            )
+            if (
+                item.score_status is ScoreStatus.SCORED
+                and item.composite_score is not None
+            ):
+                print(f"Scorable: {item.is_scorable}")
+                print(f"Score: {round(item.composite_score, 1)}\n")
+            elif item.score_status is ScoreStatus.UNSCORED:
+                print(f"Image was not scored: {item.unscorable_reason}\n")
+            else:
+                print(f"Scorable: {item.is_scorable}\n")
+
+
 def main():
     args: argparse.Namespace = build_parser().parse_args()
     if args.exiftool:
@@ -54,21 +87,14 @@ def main():
 
     try:
         manifest = build_manifest(candidates)
-        if args.verbose:
-            for item in manifest:
-                print(
-                    f"Name: {Path(item.path).name}\n"
-                    f"File type: {item.file_type}\n"
-                    f"Capture time: {item.capture_time}\n"
-                    f"Exposure: {item.exposure}\n"
-                    f"ISO: {item.iso}\n"
-                    f"Aperature: {item.aperture}"
-                )
-                print(f"Scorable: {item.is_scorable}")
+
         if args.dry_run:
-            print(f"Manifest contains {len(manifest)} photos")
-            for line in directory_summary(manifest, src_dir):
-                print(line)
+            print_manifest_report(manifest, src_dir, args.verbose)
+            sys.exit(0)
+
+        scored_manifest = score_imgs(manifest)
+
+        print_manifest_report(scored_manifest, src_dir, args.verbose, True)
 
     except ExiftoolNotFound as exc:
         print(str(exc), file=sys.stderr)

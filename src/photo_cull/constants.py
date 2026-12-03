@@ -1,3 +1,5 @@
+import rawpy as rp
+
 IMG_FILE_TYPES = {
     ".jpg",
     ".jpeg",
@@ -52,3 +54,14 @@ RAW_EXTENSIONS = {
     ".araw",
 }
 JPEG_EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".jfif"}
+
+OUTPUT_BPS: int = 8
+
+RAW_PARAMS: rp.Params = rp.Params(
+    half_size=True,
+    output_bps=OUTPUT_BPS,
+    use_camera_wb=True,
+    no_auto_bright=True,
+)
+
+THUMBNAIL_SIZE = (1024, 1024)

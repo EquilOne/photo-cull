@@ -32,11 +32,14 @@ class ManifestEntry:
     iso: int | None
     aperture: float | None
     file_type: FileType
-    sharpness: float | None = None
-    exposure_fit: float | None = None
     composite_score: float | None = None
-    review_flags: ReviewFlag | None = None
+    exposure_fit: float | None = None
+    preview_median_luma: float | None = None
+    preview_near_black_fraction: float | None = None
+    preview_near_white_fraction: float | None = None
+    review_flags: frozenset[ReviewFlag] | None = frozenset()
     score_status: ScoreStatus | None = None
+    sharpness: float | None = None
     unscorable_reason: str | None = None
 
     @property
