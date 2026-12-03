@@ -77,7 +77,7 @@ def _iso_capture_time(value: str | None) -> str | None:
     )
 
 
-def _aperature_value(record: dict, *keys: str) -> float | None:
+def _aperture_value(record: dict, *keys: str) -> float | None:
     for key in keys:
         value = record.get(key)
         if value is None or value == "":
@@ -176,7 +176,7 @@ def build_manifest(paths: list[str]) -> list[ManifestEntry]:
                 ),
                 exposure=_first(record, "ExposureTime"),
                 iso=_first(record, "ISO"),
-                aperture=_aperature_value(record, "FNumber", "AperatureValue"),
+                aperture=_aperture_value(record, "FNumber", "ApertureValue"),
                 file_type=file_type,
             )
         )
