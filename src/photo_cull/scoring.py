@@ -61,7 +61,7 @@ def to_preview(entry: ManifestEntry) -> Image.Image:
 def calc_sharpness(img: Image.Image, pixels: NDArray) -> float | None:
     img_size = img.size
     img_min = 3
-    if all(val <= img_min for val in img_size):
+    if any(val <= img_min for val in img_size):
         return None
     center = pixels[1:-1, 1:-1]
     top = pixels[:-2, 1:-1]
