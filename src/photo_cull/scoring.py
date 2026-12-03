@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import numpy as np
 import rawpy as rp
@@ -93,6 +94,13 @@ def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
 def score_imgs(manifest: list[ManifestEntry]) -> list[ManifestEntry]:
     scored_manifest = []
     for entry in manifest:
+        if entry.file_type is FileType.OTHER:
+            entry.score_status = ScoreStatus.UNSCORED
+            entry.unscorable_reason = (
+                f"Unsupported file type: {Path(entry.path).suffix}"
+            )
+            scored_manifest.append(entry)
+            continue
         try:
             img_prev = to_preview(entry)
         except PreviewFailure as e:
