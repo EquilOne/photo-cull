@@ -234,3 +234,7 @@ wheels/
 
 # Test files
 test_shoots/
+
+# Run logs
+logs/
+

@@ -1,11 +1,13 @@
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 from .constants import IMG_FILE_TYPES
 from .exiftool import ExiftoolNotFound
 from .ingest import ManifestEntry, ScoreStatus, build_manifest, directory_summary
+from .log import write_run_log
 from .scoring import score_imgs
 
 
@@ -47,7 +49,7 @@ def find_image_paths(src_path) -> list[str]:
 
 def print_manifest_report(
     manifest: list[ManifestEntry], src_dir, verbose=False, scored=False
-) -> None:
+):
     if scored:
         print(f"Scored run manifest contains {len(manifest)} photos")
     else:
@@ -57,27 +59,29 @@ def print_manifest_report(
 
     if verbose:
         for item in manifest:
-            print(
+            block = (
                 f"Name: {Path(item.path).name}\n"
                 f"File type: {item.file_type}\n"
                 f"Capture time: {item.capture_time}\n"
                 f"Exposure: {item.exposure}\n"
                 f"ISO: {item.iso}\n"
-                f"Aperature: {item.aperture}"
+                f"Aperture: {item.aperture}"
             )
             if (
                 item.score_status is ScoreStatus.SCORED
                 and item.composite_score is not None
             ):
-                print(f"Scorable: {item.is_scorable}")
-                print(f"Score: {round(item.composite_score, 1)}\n")
+                block += f"\nScorable: {item.is_scorable}\n"
+                block += f"Score: {round(item.composite_score, 1)}\n"
             elif item.score_status is ScoreStatus.UNSCORED:
-                print(f"Image was not scored: {item.unscorable_reason}\n")
+                block += f"\nImage was not scored: {item.unscorable_reason}\n"
             else:
-                print(f"Scorable: {item.is_scorable}\n")
+                block += f"\nScorable: {item.is_scorable}\n"
+            print(block)
 
 
 def main():
+    start_time = time.perf_counter()
     args: argparse.Namespace = build_parser().parse_args()
     if args.exiftool:
         os.environ["PHOTO_CULL_EXIFTOOL"] = args.exiftool
@@ -87,15 +91,27 @@ def main():
 
     try:
         manifest = build_manifest(candidates)
-
-        if args.dry_run:
-            print_manifest_report(manifest, src_dir, args.verbose)
-            sys.exit(0)
-
-        scored_manifest = score_imgs(manifest)
-
-        print_manifest_report(scored_manifest, src_dir, args.verbose, True)
-
     except ExiftoolNotFound as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
+
+    if args.dry_run:
+        print_manifest_report(manifest, src_dir, args.verbose)
+        write_run_log(
+            manifest,
+            src_dir,
+            args,
+            scored=False,
+            elapsed=time.perf_counter() - start_time,
+        )
+        sys.exit(0)
+
+    scored_manifest = score_imgs(manifest)
+    print_manifest_report(scored_manifest, src_dir, args.verbose, scored=True)
+    write_run_log(
+        scored_manifest,
+        src_dir,
+        args,
+        scored=True,
+        elapsed=time.perf_counter() - start_time,
+    )
