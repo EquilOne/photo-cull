@@ -78,20 +78,6 @@ def global_sharpness(
     return float(median(tile_laps))
 
 
-# def calc_sharpness(img: Image.Image, pixels: NDArray) -> float | None:
-#     img_size = img.size
-#     img_min = 3
-#     if any(val <= img_min for val in img_size):
-#         return None
-#     center = pixels[1:-1, 1:-1]
-#     top = pixels[:-2, 1:-1]
-#     bottom = pixels[2:, 1:-1]
-#     left = pixels[1:-1, :-2]
-#     right = pixels[1:-1, 2:]
-#     lap = (4 * center) - top - bottom - left - right
-#     return float(lap.var())
-
-
 def tile_laplacian_variance(t_lum_float: np.ndarray) -> float:
     ctr_luma = t_lum_float[1:-1, 1:-1]
     lap_resps = (
