@@ -19,9 +19,26 @@ class ReviewFlag(StrEnum):
     RNWHITE = "review_near_white"
 
 
+class ReviewReason(StrEnum):
+    BEHAVIOR_INCONCLUSIVE = "behavior_inconclusive"
+    MOTION_BLUR = "motion_blur"
+    SHARPNESS_MARGIN = "sharpness_margin"
+    NEAR_BRACKET_2FRAME = "near_bracket_2frame"
+
+
 class ScoreStatus(StrEnum):
     SCORED = "scored"
     UNSCORED = "unscored"
+
+
+class GroupBasis(StrEnum):
+    TIME = "time"
+    PHASH = "phash"
+
+
+class BracketVerdict(StrEnum):
+    EXPOSURE = "exposure"
+    FOCUS = "focus"
 
 
 @dataclass
@@ -32,14 +49,25 @@ class ManifestEntry:
     iso: int | None
     aperture: float | None
     file_type: FileType
+    bracket_verdict: BracketVerdict | None = None
     composite_score: float | None = None
+    ev_est: float | None = None
+    exposure_compensation: float | None = None
     exposure_fit: float | None = None
+    group_basis: GroupBasis | None = None
+    group_id: int | None = None
+    phash: str | None = None
     preview_median_luma: float | None = None
     preview_near_black_fraction: float | None = None
     preview_near_white_fraction: float | None = None
     review_flags: frozenset[ReviewFlag] | None = frozenset()
+    review_reason: ReviewReason | None = None
     score_status: ScoreStatus | None = None
     sharpness: float | None = None
+    subsec: float | None = None
+    # Lesson 5: 3×3 grid, row-major.
+    tile_laplacian_var: tuple[float, ...] | None = None
+    tile_tenengrad: tuple[float, ...] | None = None
     unscorable_reason: str | None = None
 
     @property

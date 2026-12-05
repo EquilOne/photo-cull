@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import io
+from enum import StrEnum
 from pathlib import Path
+from statistics import median
 
+import imagehash
 import numpy as np
 import rawpy as rp
 from numpy.typing import NDArray
@@ -17,6 +20,13 @@ __all__ = ["ManifestEntry"]
 
 class PreviewFailure(Exception):
     """A file could not be turned into a preview."""
+
+
+class TileMetrics(StrEnum):
+    T_LAP_VAR = "t_lap_var"
+    TEN_TOTAL = "ten_total"
+    HORIZ_STRENGTH = "horiz_strength"
+    VERT_STRENGTH = "vert_strength"
 
 
 def decode_raw(file: ManifestEntry) -> Image.Image:
@@ -58,18 +68,78 @@ def to_preview(entry: ManifestEntry) -> Image.Image:
         raise PreviewFailure(f"{entry.file_type} cannot be turned into a image preview")
 
 
-def calc_sharpness(img: Image.Image, pixels: NDArray) -> float | None:
-    img_size = img.size
+def global_sharpness(
+    tile_scores: list[dict[TileMetrics, float]],
+) -> float:
+    tile_laps: list[float] = []
+    for tile_score in tile_scores:
+        lap: float = tile_score[TileMetrics.T_LAP_VAR]
+        tile_laps.append(lap)
+    return float(median(tile_laps))
+
+
+# def calc_sharpness(img: Image.Image, pixels: NDArray) -> float | None:
+#     img_size = img.size
+#     img_min = 3
+#     if any(val <= img_min for val in img_size):
+#         return None
+#     center = pixels[1:-1, 1:-1]
+#     top = pixels[:-2, 1:-1]
+#     bottom = pixels[2:, 1:-1]
+#     left = pixels[1:-1, :-2]
+#     right = pixels[1:-1, 2:]
+#     lap = (4 * center) - top - bottom - left - right
+#     return float(lap.var())
+
+
+def tile_laplacian_variance(t_lum_float: np.ndarray) -> float:
+    ctr_luma = t_lum_float[1:-1, 1:-1]
+    lap_resps = (
+        4 * ctr_luma
+        - t_lum_float[:-2, 1:-1]
+        - t_lum_float[2:, 1:-1]
+        - t_lum_float[1:-1, :-2]
+        - t_lum_float[1:-1, 2:]
+    )
+    return float(lap_resps.var())
+
+
+def tile_tenengrad(t_lum_float: np.ndarray) -> tuple[float, float, float]:
+    vert_grad, horiz_grad = np.gradient(t_lum_float)
+    grad_mag_sq = horiz_grad**2 + vert_grad**2
+    total = float(grad_mag_sq.mean())
+    horiz_strength = float((horiz_grad**2).mean())
+    vert_strength = float((vert_grad**2).mean())
+    return total, horiz_strength, vert_strength
+
+
+def tile_metrics(pv_luma: np.ndarray) -> list[dict[TileMetrics, float]] | None:
+    img_size = pv_luma.shape
     img_min = 3
     if any(val <= img_min for val in img_size):
         return None
-    center = pixels[1:-1, 1:-1]
-    top = pixels[:-2, 1:-1]
-    bottom = pixels[2:, 1:-1]
-    left = pixels[1:-1, :-2]
-    right = pixels[1:-1, 2:]
-    lap = (4 * center) - top - bottom - left - right
-    return float(lap.var())
+    img_h, img_w = pv_luma.shape
+    tile_h, tile_w = img_h // 3, img_w // 3
+    tile_scores = []
+    for t_row in range(3):
+        for t_col in range(3):
+            r0 = t_row * tile_h
+            r1 = (t_row + 1) * tile_h if t_row < 2 else img_h
+            c0 = t_col * tile_w
+            c1 = (t_col + 1) * tile_w if t_col < 2 else img_w
+            t_luma = pv_luma[r0:r1, c0:c1]
+            t_lum_float = t_luma.astype(np.float32)
+            ten_total, horiz_strength, vert_strength = tile_tenengrad(t_lum_float)
+            t_lap_var = tile_laplacian_variance(t_lum_float)
+            tile_scores.append(
+                {
+                    TileMetrics.T_LAP_VAR: t_lap_var,
+                    TileMetrics.TEN_TOTAL: ten_total,
+                    TileMetrics.HORIZ_STRENGTH: horiz_strength,
+                    TileMetrics.VERT_STRENGTH: vert_strength,
+                }
+            )
+    return tile_scores
 
 
 def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
@@ -109,17 +179,21 @@ def score_imgs(manifest: list[ManifestEntry]) -> list[ManifestEntry]:
             scored_manifest.append(entry)
             continue
         pixels = np.asarray(img_prev, dtype=np.float32)
-        sharpness = calc_sharpness(img_prev, pixels)
         exposure_fit: float = calc_exposure_fit(entry, pixels)
-        if sharpness is not None:
-            composite_score: float = sharpness * exposure_fit
-            entry.composite_score = composite_score
-            entry.score_status = ScoreStatus.SCORED
-            entry.sharpness = sharpness
-        else:
+        t_metrics = tile_metrics(pixels)
+        if t_metrics is None:
             entry.score_status = ScoreStatus.UNSCORED
             entry.unscorable_reason = (
                 "Image could not be scored: image size is too small"
             )
+            scored_manifest.append(entry)
+            continue
+        sharpness = global_sharpness(t_metrics)
+        composite_score: float = sharpness * exposure_fit
+        entry.composite_score = composite_score
+        entry.score_status = ScoreStatus.SCORED
+        entry.sharpness = sharpness
+        entry.phash = str(imagehash.phash(img_prev, hash_size=8))
+
         scored_manifest.append(entry)
     return scored_manifest

@@ -33,6 +33,39 @@ EXIFTOOL_TAGS = [
     "-FNumber",
     "-ApertureValue",
     "-SubSecTimeOriginal",
+    "-ExposureMode",
+    "-ExposureCompensation",
+    "-ExposureBiasValue",
+    "-BracketMode",
+    "-BracketValue",
+    "-BracketShotNumber",
+    "-AutoExposureBracketing",
+    "-HDRInfo",
+    "-FocusBracketing",
+    "-FocusBracketingInfo",
+    "-WBBracket*",
+    "-AutoBracketing",
+    "-ExposureBracketStepSize",
+    "-DriveMode2",
+    "-BurstMode",
+    "-BracketSettings",
+    "-HDR",
+    "-FocusBracket",
+    "-MergedImages",
+    "-ExposureBracketShotNumber",
+    "-BracketShotNumber2",
+    "-ReleaseMode",
+    "-ReleaseMode3",
+    "-DriveMode",
+    "-HDRSetting",
+    "-HDRLevel",
+    "-BracketingInfo",
+    "-AEBracketingSteps",
+    "-BracketSet",
+    "-BracketProgram",
+    "-BracketIncrement",
+    "-ExposureBracketValue",
+    "-ShootingMode",
 ]
 
 
@@ -41,11 +74,11 @@ class ExiftoolNotFound(RuntimeError):
 
 
 def _bundled_candidate() -> Path | None:
-    """PyInstaller extraction dir, if this ever runs frozen."""
+    """PyInstaller extraction dir, if this ever:kj runs frozen."""
     base = getattr(sys, "_MEIPASS", None)
     if not base:
         return None
-    candidate = Path(base) / ("exiftool.exe" if os.name == "nt" else "exiftool")
+    candidate = Path(base) / {"nt": "exiftool.exe"}.get(os.name, "exiftool")
     return candidate if candidate.exists() else None
 
 
