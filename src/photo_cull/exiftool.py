@@ -74,7 +74,7 @@ class ExiftoolNotFound(RuntimeError):
 
 
 def _bundled_candidate() -> Path | None:
-    """PyInstaller extraction dir, if this ever:kj runs frozen."""
+    """PyInstaller extraction dir, if this ever runs frozen."""
     base = getattr(sys, "_MEIPASS", None)
     if not base:
         return None

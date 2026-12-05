@@ -67,7 +67,9 @@ class ManifestEntry:
     subsec: float | None = None
     # Lesson 5: 3×3 grid, row-major.
     tile_laplacian_var: tuple[float, ...] | None = None
-    tile_tenengrad: tuple[float, ...] | None = None
+    tile_tenengrad_total: tuple[float, ...] | None = None
+    tenengrad_horiz_strength: tuple[float, ...] | None = None
+    tenengrad_vert_strength: tuple[float, ...] | None = None
     unscorable_reason: str | None = None
 
     @property

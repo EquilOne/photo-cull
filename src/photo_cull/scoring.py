@@ -69,13 +69,9 @@ def to_preview(entry: ManifestEntry) -> Image.Image:
 
 
 def global_sharpness(
-    tile_scores: list[dict[TileMetrics, float]],
+    tile_lap_scores: tuple[float, ...],
 ) -> float:
-    tile_laps: list[float] = []
-    for tile_score in tile_scores:
-        lap: float = tile_score[TileMetrics.T_LAP_VAR]
-        tile_laps.append(lap)
-    return float(median(tile_laps))
+    return float(median(tile_lap_scores))
 
 
 def tile_laplacian_variance(t_lum_float: np.ndarray) -> float:
@@ -99,14 +95,22 @@ def tile_tenengrad(t_lum_float: np.ndarray) -> tuple[float, float, float]:
     return total, horiz_strength, vert_strength
 
 
-def tile_metrics(pv_luma: np.ndarray) -> list[dict[TileMetrics, float]] | None:
+def tile_metrics(
+    pv_luma: np.ndarray,
+) -> (
+    tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], tuple[float, ...]]
+    | None
+):
     img_size = pv_luma.shape
     img_min = 3
     if any(val <= img_min for val in img_size):
         return None
     img_h, img_w = pv_luma.shape
     tile_h, tile_w = img_h // 3, img_w // 3
-    tile_scores = []
+    t_lap_vars: list[float] = []
+    ten_totals: list[float] = []
+    ten_hstrengths: list[float] = []
+    ten_vstrengths: list[float] = []
     for t_row in range(3):
         for t_col in range(3):
             r0 = t_row * tile_h
@@ -116,16 +120,17 @@ def tile_metrics(pv_luma: np.ndarray) -> list[dict[TileMetrics, float]] | None:
             t_luma = pv_luma[r0:r1, c0:c1]
             t_lum_float = t_luma.astype(np.float32)
             ten_total, horiz_strength, vert_strength = tile_tenengrad(t_lum_float)
-            t_lap_var = tile_laplacian_variance(t_lum_float)
-            tile_scores.append(
-                {
-                    TileMetrics.T_LAP_VAR: t_lap_var,
-                    TileMetrics.TEN_TOTAL: ten_total,
-                    TileMetrics.HORIZ_STRENGTH: horiz_strength,
-                    TileMetrics.VERT_STRENGTH: vert_strength,
-                }
-            )
-    return tile_scores
+            t_lap_vars.append(tile_laplacian_variance(t_lum_float))
+            ten_totals.append(ten_total)
+            ten_hstrengths.append(horiz_strength)
+            ten_vstrengths.append(vert_strength)
+
+    return (
+        tuple(t_lap_vars),
+        tuple(ten_totals),
+        tuple(ten_hstrengths),
+        tuple(ten_vstrengths),
+    )
 
 
 def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
@@ -145,6 +150,13 @@ def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
     fit = 0.8 if near_black >= 0.50 or near_white >= 0.50 else 1.0
     entry.exposure_fit = fit
     return fit
+
+
+def percentile_ranks(values: np.ndarray) -> np.ndarray:
+    order = np.argsort(values)
+    ranks = np.empty_like(order, dtype=np.float64)
+    ranks[order] = np.arange(len(values))
+    return ranks / max(len(values) - 1, 1)
 
 
 def score_imgs(manifest: list[ManifestEntry]) -> list[ManifestEntry]:
@@ -174,7 +186,14 @@ def score_imgs(manifest: list[ManifestEntry]) -> list[ManifestEntry]:
             )
             scored_manifest.append(entry)
             continue
-        sharpness = global_sharpness(t_metrics)
+
+        (
+            entry.tile_laplacian_var,
+            entry.tile_tenengrad_total,
+            entry.tenengrad_horiz_strength,
+            entry.tenengrad_vert_strength,
+        ) = t_metrics
+        sharpness = global_sharpness(entry.tile_laplacian_var)
         composite_score: float = sharpness * exposure_fit
         entry.composite_score = composite_score
         entry.score_status = ScoreStatus.SCORED
