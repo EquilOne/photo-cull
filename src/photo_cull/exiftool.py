@@ -25,9 +25,12 @@ Or point photo-cull at an existing binary:
 EXIFTOOL_TAGS = [
     "-SourceFile",
     "-FileTypeExtension",
+    "-Make",
+    "-Model",
     "-DateTimeOriginal",
     "-CreateDate",
     "-ExposureTime",
+    "-SonyExposureTime2",
     "-ShutterSpeedValue",
     "-ISO",
     "-FNumber",
@@ -99,7 +102,7 @@ def find_exiftool() -> str:
 
 
 def run_exiftool_json(paths: list[str]) -> list[dict]:
-    """Run exiftool once over `pahts`; return one dict per file.
+    """Run exiftool once over `paths`; return one dict per file.
     Files with no EXIF simply omit the relevant keys - callers use .get().
     """
     if not paths:
