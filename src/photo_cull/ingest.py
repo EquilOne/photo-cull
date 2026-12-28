@@ -42,6 +42,11 @@ class BracketVerdict(StrEnum):
     FOCUS = "focus"
 
 
+class EvSource(StrEnum):
+    EXIF = "exif"
+    ESTIMATED_EV = "estimated_ev"
+
+
 @dataclass(frozen=True)
 class BracketExif:
     exposure_mode: int | None = None

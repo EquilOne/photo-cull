@@ -1,11 +1,14 @@
 import itertools
+import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from statistics import median
 
 from .constants import (
     CLOCK_JITTER_TOLERANCE_SECONDS,
     EXPOSURE_ROUNDING_TOLERANCE_RATIO,
 )
-from .ingest import GroupBasis, ManifestEntry
+from .ingest import EvSource, GroupBasis, ManifestEntry
 
 
 class DisjointSet:
@@ -117,6 +120,53 @@ def assign_groups(
     return sorted_groups
 
 
+@dataclass(frozen=True)
+class _ExposureExifSummary:
+    has_exclusion: bool
+    all_direct_exposure: bool
+    any_exposure_exif: bool
+
+
+def _summarize_exposure_exif(entries: list[ManifestEntry]) -> _ExposureExifSummary:
+
+    has_exclusion = any(
+        entry.bracket_exif is not None
+        and (
+            entry.bracket_exif.is_focus_bracket
+            or entry.bracket_exif.is_hdr_or_merged
+            or entry.bracket_exif.is_wb_bracket
+        )
+        for entry in entries
+    )
+    all_direct_exposure = bool(entries) and all(
+        entry.bracket_exif is not None
+        and entry.bracket_exif.has_direct_exposure_bracket
+        for entry in entries
+    )
+    any_exposure_exif = any(
+        entry.bracket_exif is not None
+        and (
+            entry.bracket_exif.has_direct_exposure_bracket
+            or entry.bracket_exif.has_partial_exposure_bracket
+        )
+        for entry in entries
+    )
+
+    return _ExposureExifSummary(has_exclusion, all_direct_exposure, any_exposure_exif)
+
+
+def _is_iso_only_change(entries: list[ManifestEntry]) -> bool:
+    if not entries or any(
+        entry.iso is None or entry.exposure_seconds is None or entry.aperture is None
+        for entry in entries
+    ):
+        return False
+    iso_varies = len({e.iso for e in entries}) > 1
+    exposure_seconds_is_constant = len({e.exposure_seconds for e in entries}) == 1
+    aperture_is_constant = len({e.aperture for e in entries}) == 1
+    return all((iso_varies, exposure_seconds_is_constant, aperture_is_constant))
+
+
 def _entry_sort_key(index: int, entry: ManifestEntry) -> tuple[bool, str, float, int]:
     return (
         entry.capture_time is None,
@@ -196,3 +246,41 @@ def _is_long_exposure_continuation(
             return True
         return _are_both_direct_exposure_brackets(prev_entry, curr_entry)
     return True
+
+
+def _choose_ev_source(
+    entries: list[ManifestEntry],
+) -> tuple[EvSource | None, list[float] | None]:
+    if not entries:
+        return None, None
+    exif_values = [
+        entry.exposure_compensation
+        for entry in entries
+        if entry.exposure_compensation is not None
+        and math.isfinite(entry.exposure_compensation)
+    ]
+    estimated_ev_values = [
+        entry.estimated_ev
+        for entry in entries
+        if entry.estimated_ev is not None and math.isfinite(entry.estimated_ev)
+    ]
+    if len(exif_values) == len(entries):
+        return EvSource.EXIF, exif_values
+    elif len(estimated_ev_values) == len(entries):
+        return EvSource.ESTIMATED_EV, estimated_ev_values
+    return None, None
+
+
+def _is_geometric_ladder(
+    values: list[float], *, source: EvSource, min_photos: int = 3
+) -> bool:
+    ordered = sorted(set(values))
+    if len(ordered) < min_photos:
+        return False
+    diffs = [b - a for a, b in itertools.pairwise(ordered)]
+    step = median(diffs)
+    if step <= 0:
+        return False
+    tol = min(0.35, (0.25 * step)) if source is EvSource.EXIF else 0.25 * step
+
+    return all(abs(diff - step) <= tol for diff in diffs)
