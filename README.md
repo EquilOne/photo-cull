@@ -38,7 +38,7 @@ uv run photo-cull <shoot-dir> [flags]
 | Flag | Description |
 | --- | --- |
 | `-n` / `--dry-run` | Print the dry-run report: the total photo count plus a folder-structure summary — one line per directory (tree-indented) with its image count and capture date, `earliest → latest` date range, `(+N undated)` for files missing EXIF dates, or `no dates` when a directory has none — then exit without scoring |
-| `-V` / `--verbose` | Also print the full manifest, one entry per photo (file type, capture time, exposure, ISO, aperture; scored runs add scorable/score status) |
+| `-v` / `--verbose` | Also print the full manifest, one entry per photo (file type, capture time, exposure, ISO, aperture; scored runs add supported-format/score status) |
 | `-T` / `--threshold` | Minimum score to keep (float, default `0.75`); accepted by the CLI but currently not applied |
 | `-x` / `--exiftool` | Path to the exiftool binary, overriding automatic detection |
 
@@ -99,12 +99,12 @@ Project layout (`src/photo_cull/`):
 | Module | Purpose |
 | --- | --- |
 | `exiftool.py` | Binary wrapper — the only module that shells out |
-| `ingest.py` | Manifest building, `ManifestEntry` dataclass, `directory_summary()` folder-tree output |
-| `scoring.py` | RAW/JPEG preview decoding and sharpness/exposure scoring (`score_imgs()`, `PreviewFailure`) |
-| `clustering.py` | Present but currently empty; no clustering behavior is implemented |
-| `log.py` | Run-log setup and rotation, per-entry report writer |
+| `ingest.py` | Manifest building, `ManifestEntry` dataclass, `format_directory_summary()` folder-tree output |
+| `scoring.py` | RAW/JPEG preview decoding and sharpness/exposure scoring (`score_manifest()`, `PreviewDecodeError`) |
+| `clustering.py` | Time-burst and perceptual-hash grouping (`group_time_bursts()`, `merge_bursts_by_phash()`, `assign_groups()`) |
+| `log.py` | Run-log rotation and per-entry report writer (`rotate_run_log()`, `write_run_log()`) |
 | `cli.py` | Argparse and `main()` |
-| `constants.py` | Extension lists and `file_type` derivation, plus `THUMBNAIL_SIZE`, `RAW_PARAMS`, `OUTPUT_BPS` |
+| `constants.py` | Extension lists and `file_type` derivation, plus `PREVIEW_MAX_SIZE_PX`, `RAW_POSTPROCESS_PARAMS`, `RAW_OUTPUT_BITS_PER_SAMPLE`, and clustering tolerances |
 
 Note for contributors: the console script maps `photo-cull = "photo_cull:main"`, and `__init__.py` re-exports `main` from `.cli` (its `__all__` satisfies ruff F401). Never point the script at `photo_cull.cli:main`.
 
