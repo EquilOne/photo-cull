@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 from enum import StrEnum
 from pathlib import Path
 from statistics import median
@@ -101,12 +102,10 @@ def tile_metrics(
     tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], tuple[float, ...]]
     | None
 ):
-    img_size = pv_luma.shape
-    img_min = 3
-    if any(val <= img_min for val in img_size):
-        return None
     img_h, img_w = pv_luma.shape
     tile_h, tile_w = img_h // 3, img_w // 3
+    if tile_h < 3 or tile_w < 3:
+        return None
     t_lap_vars: list[float] = []
     ten_totals: list[float] = []
     ten_hstrengths: list[float] = []
@@ -134,7 +133,9 @@ def tile_metrics(
 
 
 def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
-    entry.preview_median_luma = float(np.median(pixels))
+    median_luma = float(np.median(pixels))
+    entry.preview_median_luma = median_luma
+    entry.ev_est = estimate_ev(median_luma)
     near_black = float(np.mean(pixels <= 2))
     near_white = float(np.mean(pixels >= 253))
     entry.preview_near_black_fraction = near_black
@@ -150,6 +151,10 @@ def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
     fit = 0.8 if near_black >= 0.50 or near_white >= 0.50 else 1.0
     entry.exposure_fit = fit
     return fit
+
+
+def estimate_ev(median_luma: float) -> float:
+    return math.log2((median_luma + 1.0) / 128.0)
 
 
 def percentile_ranks(values: np.ndarray) -> np.ndarray:
