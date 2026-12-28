@@ -37,6 +37,86 @@ class DisjointSet:
         return list(groups.values())
 
 
+def sort_manifest(manifest: list[ManifestEntry]) -> list[tuple[int, ManifestEntry]]:
+    return sorted(enumerate(manifest), key=lambda pair: _entry_sort_key(*pair))
+
+
+def group_time_bursts(
+    manifest: list[ManifestEntry],
+    burst_window_sec: float = 1.5,
+    hamming_threshold: int = 10,
+) -> tuple[DisjointSet, list[list[int]]]:
+    ordered = sort_manifest(manifest)
+    disjoint_groups = DisjointSet(len(manifest))
+    moments = [_parse_capture_datetime(entry) for _, entry in ordered]
+    for i in range(1, len(ordered)):
+        prev_idx, prev_entry = ordered[i - 1]
+        curr_idx, curr_entry = ordered[i]
+        prev_moment, curr_moment = moments[i - 1], moments[i]
+        if curr_moment is None or prev_moment is None:
+            continue
+        gap_sec = (curr_moment - prev_moment).total_seconds()
+        if gap_sec <= burst_window_sec or _is_long_exposure_continuation(
+            prev_entry, curr_entry, gap_sec, burst_window_sec, hamming_threshold
+        ):
+            disjoint_groups.union(prev_idx, curr_idx)
+    return disjoint_groups, disjoint_groups.subsets()
+
+
+def merge_bursts_by_phash(
+    manifest: list[ManifestEntry],
+    disjoint_groups: DisjointSet,
+    time_bursts: list[list[int]],
+    hamming_threshold: int = 10,
+) -> tuple[DisjointSet, list[tuple[int, int, int]]]:
+    phash_links: list[tuple[int, int, int]] = []
+    for i in range(len(time_bursts)):
+        for j in range(i + 1, len(time_bursts)):
+            if disjoint_groups.find(time_bursts[i][0]) == disjoint_groups.find(
+                time_bursts[j][0]
+            ):
+                continue
+            for a, b in itertools.product(time_bursts[i], time_bursts[j]):
+                hash_a, hash_b = manifest[a].phash, manifest[b].phash
+                if hash_a is None or hash_b is None:
+                    continue
+                dist = _compute_phash_distance(hash_a, hash_b)
+                if dist <= hamming_threshold:
+                    disjoint_groups.union(a, b)
+                    phash_links.append((a, b, dist))
+                    break
+    return disjoint_groups, phash_links
+
+
+def assign_groups(
+    manifest: list[ManifestEntry],
+    disjoint_groups: DisjointSet,
+    phash_links: list[tuple[int, int, int]],
+) -> list[list[int]]:
+    groups = disjoint_groups.subsets()
+
+    def group_sort_key(group: list[int]) -> tuple[bool, str, float, int]:
+        keys = []
+        for idx in group:
+            keys.append(_entry_sort_key(idx, manifest[idx]))
+        return min(keys)
+
+    sorted_groups = sorted(groups, key=group_sort_key)
+    phash_roots: set[int] = {disjoint_groups.find(a) for a, _, _ in phash_links}
+    for group_id, group in enumerate(sorted_groups):
+        if disjoint_groups.find(group[0]) in phash_roots:
+            basis = GroupBasis.PHASH
+        elif len(group) > 1:
+            basis = GroupBasis.TIME
+        else:
+            basis = None
+
+        for idx in group:
+            manifest[idx].group_id = group_id
+            manifest[idx].group_basis = basis
+    return sorted_groups
+
+
 def _entry_sort_key(index: int, entry: ManifestEntry) -> tuple[bool, str, float, int]:
     return (
         entry.capture_time is None,
@@ -116,83 +196,3 @@ def _is_long_exposure_continuation(
             return True
         return _are_both_direct_exposure_brackets(prev_entry, curr_entry)
     return True
-
-
-def sort_manifest(manifest: list[ManifestEntry]) -> list[tuple[int, ManifestEntry]]:
-    return sorted(enumerate(manifest), key=lambda pair: _entry_sort_key(*pair))
-
-
-def group_time_bursts(
-    manifest: list[ManifestEntry],
-    burst_window_sec: float = 1.5,
-    hamming_threshold: int = 10,
-) -> tuple[DisjointSet, list[list[int]]]:
-    ordered = sort_manifest(manifest)
-    disjoint_groups = DisjointSet(len(manifest))
-    moments = [_parse_capture_datetime(entry) for _, entry in ordered]
-    for i in range(1, len(ordered)):
-        prev_idx, prev_entry = ordered[i - 1]
-        curr_idx, curr_entry = ordered[i]
-        prev_moment, curr_moment = moments[i - 1], moments[i]
-        if curr_moment is None or prev_moment is None:
-            continue
-        gap_sec = (curr_moment - prev_moment).total_seconds()
-        if gap_sec <= burst_window_sec or _is_long_exposure_continuation(
-            prev_entry, curr_entry, gap_sec, burst_window_sec, hamming_threshold
-        ):
-            disjoint_groups.union(prev_idx, curr_idx)
-    return disjoint_groups, disjoint_groups.subsets()
-
-
-def merge_bursts_by_phash(
-    manifest: list[ManifestEntry],
-    disjoint_groups: DisjointSet,
-    time_bursts: list[list[int]],
-    hamming_threshold: int = 10,
-) -> tuple[DisjointSet, list[tuple[int, int, int]]]:
-    phash_links: list[tuple[int, int, int]] = []
-    for i in range(len(time_bursts)):
-        for j in range(i + 1, len(time_bursts)):
-            if disjoint_groups.find(time_bursts[i][0]) == disjoint_groups.find(
-                time_bursts[j][0]
-            ):
-                continue
-            for a, b in itertools.product(time_bursts[i], time_bursts[j]):
-                hash_a, hash_b = manifest[a].phash, manifest[b].phash
-                if hash_a is None or hash_b is None:
-                    continue
-                dist = _compute_phash_distance(hash_a, hash_b)
-                if dist <= hamming_threshold:
-                    disjoint_groups.union(a, b)
-                    phash_links.append((a, b, dist))
-                    break
-    return disjoint_groups, phash_links
-
-
-def assign_groups(
-    manifest: list[ManifestEntry],
-    disjoint_groups: DisjointSet,
-    phash_links: list[tuple[int, int, int]],
-) -> list[list[int]]:
-    groups = disjoint_groups.subsets()
-
-    def group_sort_key(group: list[int]) -> tuple[bool, str, float, int]:
-        keys = []
-        for idx in group:
-            keys.append(_entry_sort_key(idx, manifest[idx]))
-        return min(keys)
-
-    sorted_groups = sorted(groups, key=group_sort_key)
-    phash_roots: set[int] = {disjoint_groups.find(a) for a, _, _ in phash_links}
-    for group_id, group in enumerate(sorted_groups):
-        if disjoint_groups.find(group[0]) in phash_roots:
-            basis = GroupBasis.PHASH
-        elif len(group) > 1:
-            basis = GroupBasis.TIME
-        else:
-            basis = None
-
-        for idx in group:
-            manifest[idx].group_id = group_id
-            manifest[idx].group_basis = basis
-    return sorted_groups
