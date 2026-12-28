@@ -1,6 +1,6 @@
-import rawpy as rp
+import rawpy
 
-IMG_FILE_TYPES = {
+IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
     ".jpe",
@@ -39,7 +39,7 @@ IMG_FILE_TYPES = {
 }
 
 # Classification sets used to derive file_type for the manifest
-# (IMG_FILE_TYPES drives the scan).
+# (IMAGE_EXTENSIONS drives the scan).
 RAW_EXTENSIONS = {
     ".arw",
     ".cr2",
@@ -55,16 +55,16 @@ RAW_EXTENSIONS = {
 }
 JPEG_EXTENSIONS = {".jpg", ".jpeg", ".jpe", ".jfif"}
 
-OUTPUT_BPS: int = 8
+RAW_OUTPUT_BITS_PER_SAMPLE: int = 8
 
-RAW_PARAMS: rp.Params = rp.Params(
+RAW_POSTPROCESS_PARAMS: rawpy.Params = rawpy.Params(
     half_size=True,
-    output_bps=OUTPUT_BPS,
+    output_bps=RAW_OUTPUT_BITS_PER_SAMPLE,
     use_camera_wb=True,
     no_auto_bright=True,
 )
 
-THUMBNAIL_SIZE = (1024, 1024)
+PREVIEW_MAX_SIZE_PX = (1024, 1024)
 
-EXPOSURE_ROUNDING_TOL = 0.12
-CLOCK_JITTER_TOL = 0.05
+EXPOSURE_ROUNDING_TOLERANCE_RATIO = 0.12
+CLOCK_JITTER_TOLERANCE_SECONDS = 0.05

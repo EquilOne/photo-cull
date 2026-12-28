@@ -72,11 +72,11 @@ EXIFTOOL_TAGS = [
 ]
 
 
-class ExiftoolNotFound(RuntimeError):
+class ExiftoolNotFoundError(RuntimeError):
     """Raised when the exiftool binary cannot be located."""
 
 
-def _bundled_candidate() -> Path | None:
+def _find_bundled_exiftool() -> Path | None:
     """PyInstaller extraction dir, if this ever runs frozen."""
     base = getattr(sys, "_MEIPASS", None)
     if not base:
@@ -85,23 +85,23 @@ def _bundled_candidate() -> Path | None:
     return candidate if candidate.exists() else None
 
 
-def find_exiftool() -> str:
+def resolve_exiftool() -> str:
     """Resolve the exiftool binary: explicit override, then bundled, then PATH."""
     override = os.environ.get(EXIFTOOL_ENV_VAR)
     if override:
         if not Path(override).exists():
-            raise ExiftoolNotFound(
+            raise ExiftoolNotFoundError(
                 f"{EXIFTOOL_ENV_VAR} points at {override!r}, which does not exist."
             )
         return override
-    for candidate in (_bundled_candidate(), shutil.which("exiftool")):
+    for candidate in (_find_bundled_exiftool(), shutil.which("exiftool")):
         if candidate and Path(candidate).exists():
             return str(candidate)
 
-    raise ExiftoolNotFound(INSTALL_HINTS)
+    raise ExiftoolNotFoundError(INSTALL_HINTS)
 
 
-def run_exiftool_json(paths: list[str]) -> list[dict]:
+def fetch_exif_records(paths: list[str]) -> list[dict]:
     """Run exiftool once over `paths`; return one dict per file.
     Files with no EXIF simply omit the relevant keys - callers use .get().
     """
@@ -109,7 +109,7 @@ def run_exiftool_json(paths: list[str]) -> list[dict]:
         return []
 
     cmd = [
-        find_exiftool(),
+        resolve_exiftool(),
         "-j",  # JSON output
         "-n",  # numeric ExposureTime / FNumber / ISO
         "-config",

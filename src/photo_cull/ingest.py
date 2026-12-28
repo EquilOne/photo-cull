@@ -6,7 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from .constants import JPEG_EXTENSIONS, RAW_EXTENSIONS
-from .exiftool import run_exiftool_json
+from .exiftool import fetch_exif_records
 
 
 class FileType(StrEnum):
@@ -16,8 +16,8 @@ class FileType(StrEnum):
 
 
 class ReviewFlag(StrEnum):
-    RNBLACK = "review_near_black"
-    RNWHITE = "review_near_white"
+    NEAR_BLACK = "review_near_black"
+    NEAR_WHITE = "review_near_white"
 
 
 class ReviewReason(StrEnum):
@@ -45,11 +45,11 @@ class BracketVerdict(StrEnum):
 @dataclass(frozen=True)
 class BracketExif:
     exposure_mode: int | None = None
-    direct_exposure_bracket: bool = False
-    partial_exposure_bracket: bool = False
-    focus_bracket: bool = False
-    hdr_or_merged: bool = False
-    wb_bracket: bool = False
+    has_direct_exposure_bracket: bool = False
+    has_partial_exposure_bracket: bool = False
+    is_focus_bracket: bool = False
+    is_hdr_or_merged: bool = False
+    is_wb_bracket: bool = False
     shot_number: int | None = None
     evidence_tags: tuple[str, ...] = ()
 
@@ -58,16 +58,16 @@ class BracketExif:
 class ManifestEntry:
     aperture: float | None
     capture_time: str | None
-    exposure: float | None
+    exposure_seconds: float | None
     file_type: FileType
     iso: int | None
     path: str
-    subsec: float | None
+    subsec_seconds: float | None
     bracket_exif: BracketExif | None = None
     bracket_verdict: BracketVerdict | None = None
     composite_score: float | None = None
-    ev_est: float | None = None
-    exposure_actual: float | None = None
+    estimated_ev: float | None = None
+    actual_exposure_seconds: float | None = None
     exposure_compensation: float | None = None
     exposure_fit: float | None = None
     group_basis: GroupBasis | None = None
@@ -83,40 +83,39 @@ class ManifestEntry:
     score_status: ScoreStatus | None = None
     sharpness: float | None = None
     # Lesson 5: 3×3 grid, row-major.
-    tile_laplacian_var: tuple[float, ...] | None = None
-    tile_tenengrad_total: tuple[float, ...] | None = None
-    tenengrad_horiz_strength: tuple[float, ...] | None = None
-    tenengrad_vert_strength: tuple[float, ...] | None = None
-    unscorable_reason: str | None = None
+    tile_laplacian_variances: tuple[float, ...] | None = None
+    tile_tenengrad_totals: tuple[float, ...] | None = None
+    tile_tenengrad_horiz_strengths: tuple[float, ...] | None = None
+    tile_tenengrad_vert_strengths: tuple[float, ...] | None = None
+    unscored_reason: str | None = None
 
     @property
-    def is_scorable(self) -> bool:
-        return self.file_type != "other"
+    def is_supported_format(self) -> bool:
+        return self.file_type != FileType.OTHER
 
 
-def _file_type(path: str) -> FileType:
+def _classify_file_type(path: str) -> FileType:
     suffix = Path(path).suffix.lower() if "." in path else ""
-    ext = f"{suffix}"
-    if ext in RAW_EXTENSIONS:
+    if suffix in RAW_EXTENSIONS:
         return FileType.RAW
-    if ext in JPEG_EXTENSIONS:
+    if suffix in JPEG_EXTENSIONS:
         return FileType.JPEG
     return FileType.OTHER
 
 
-def _first(record: dict, *keys: str):
+def _first_nonempty(record: dict, *keys: str):
     for key in keys:
-        value = record.get(key)
-        if value is not None and value != "":
-            return value
+        raw_value = record.get(key)
+        if raw_value is not None and raw_value != "":
+            return raw_value
     return None
 
 
-def _iso_capture_time(value: str | None) -> str | None:
+def _format_iso_capture_time(raw_datetime: str | None) -> str | None:
     """EXIF dates look like '2024:05:03 10:22:31' -> ISO 8601."""
-    if not value:
+    if not raw_datetime:
         return None
-    date_part, _, time_part = value.partition(" ")
+    date_part, _, time_part = raw_datetime.partition(" ")
     return (
         f"{date_part.replace(':', '-')}T{time_part}"
         if time_part
@@ -124,57 +123,48 @@ def _iso_capture_time(value: str | None) -> str | None:
     )
 
 
-def _subsec_value(value: int | str | None) -> float | None:
+def _parse_subsec_seconds(raw_subsec: int | str | None) -> float | None:
     """Convert EXIF SubSecTimeOriginal digits (int or zero-padded str) to seconds."""
-    if value is None:
+    if raw_subsec is None:
         return None
-    digits = str(value).strip()
+    digits = str(raw_subsec).strip()
     if not digits or not digits.isdigit():
         return None
     return int(digits) / (10 ** len(digits))
 
 
-def _aperture_value(record: dict, *keys: str) -> float | None:
+def _parse_float(
+    record: dict, *keys: str, require_positive: bool = False
+) -> float | None:
     for key in keys:
-        value = record.get(key)
-        if value is None or value == "":
+        raw_value = record.get(key)
+        if raw_value is None or raw_value == "":
             continue
         try:
-            value_f: float = float(value)
+            parsed_value = float(raw_value)
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(value_f) or value_f <= 0:
+        if not math.isfinite(parsed_value):
             continue
-        return value_f
+        if require_positive and parsed_value <= 0:
+            continue
+        return parsed_value
     return None
 
 
-def _float_value(record: dict, *keys: str, positive_only: bool = False) -> float | None:
-    for key in keys:
-        value = record.get(key)
-        if value is None or value == "":
-            continue
-        try:
-            value_f = float(value)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(value_f):
-            continue
-        if positive_only and value_f <= 0:
-            continue
-        return value_f
-    return None
-
-
-def _int_value(value: object) -> int | None:
-    if value is None or value == "" or isinstance(value, bool):
+def _parse_int(raw_value: object) -> int | None:
+    if raw_value is None or raw_value == "" or isinstance(raw_value, bool):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value) if math.isfinite(value) and value.is_integer() else None
-    if isinstance(value, str):
-        text = value.strip()
+    if isinstance(raw_value, int):
+        return raw_value
+    if isinstance(raw_value, float):
+        return (
+            int(raw_value)
+            if math.isfinite(raw_value) and raw_value.is_integer()
+            else None
+        )
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
         try:
             return int(text)
         except ValueError:
@@ -182,22 +172,22 @@ def _int_value(value: object) -> int | None:
     return None
 
 
-def _str_value(value: object) -> str | None:
-    if value is None:
+def _parse_str(raw_value: object) -> str | None:
+    if raw_value is None:
         return None
-    text = str(value).strip()
+    text = str(raw_value).strip()
     return text or None
 
 
-def _is_nonzero_tag(value: object) -> bool:
+def _is_active_tag_value(raw_value: object) -> bool:
     """Return True if an exiftool -n tag value represents an active/non-zero state."""
-    if value is None or value == "":
+    if raw_value is None or raw_value == "":
         return False
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return math.isfinite(value) and value != 0
-    text = str(value).strip().lower()
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, (int, float)):
+        return math.isfinite(raw_value) and raw_value != 0
+    text = str(raw_value).strip().lower()
     if not text or text in {"0", "off", "none", "n/a", "false", "no", "disabled"}:
         return False
     # Handle multi-value numeric strings like Sony HDR "0 0".
@@ -217,54 +207,54 @@ def _is_nonzero_tag(value: object) -> bool:
     return True
 
 
-def _bracket_exif(
+def _extract_bracket_exif(
     record: dict, make: str | None, model: str | None
 ) -> BracketExif | None:
     brand = f"{make or ''} {model or ''}".lower()
     evidence: list[str] = []
 
-    exposure_mode = _int_value(_first(record, "ExposureMode"))
-    direct_exposure = False
-    partial_exposure = False
-    focus_bracket = False
-    hdr_or_merged = False
-    wb_bracket = False
+    exposure_mode = _parse_int(_first_nonempty(record, "ExposureMode"))
+    has_direct_exposure = False
+    has_partial_exposure = False
+    is_focus_bracket = False
+    is_hdr_or_merged = False
+    is_wb_bracket = False
 
     if exposure_mode == 2:
-        direct_exposure = True
+        has_direct_exposure = True
         evidence.append("ExposureMode=2")
 
     # Direct mode evidence by brand (Lesson 6 tiers).
     if "canon" in brand:
-        bracket_mode = _int_value(_first(record, "BracketMode"))
+        bracket_mode = _parse_int(_first_nonempty(record, "BracketMode"))
         if bracket_mode == 1:
-            direct_exposure = True
+            has_direct_exposure = True
             evidence.append("Canon:BracketMode=1")
-        if _is_nonzero_tag(_first(record, "AutoExposureBracketing")):
-            direct_exposure = True
+        if _is_active_tag_value(_first_nonempty(record, "AutoExposureBracketing")):
+            has_direct_exposure = True
             evidence.append("Canon:AutoExposureBracketing")
     if "sony" in brand:
-        release_mode = _int_value(_first(record, "ReleaseMode"))
+        release_mode = _parse_int(_first_nonempty(record, "ReleaseMode"))
         if release_mode == 5:
-            direct_exposure = True
+            has_direct_exposure = True
             evidence.append("Sony:ReleaseMode=5")
     if "panasonic" in brand:
-        burst_mode = _int_value(_first(record, "BurstMode"))
+        burst_mode = _parse_int(_first_nonempty(record, "BurstMode"))
         if burst_mode == 2:
-            direct_exposure = True
+            has_direct_exposure = True
             evidence.append("Panasonic:BurstMode=2")
     if "nikon" in brand:
-        bracket_set = _first(record, "BracketSet")
-        bracket_set_int = _int_value(bracket_set)
-        if bracket_set_int in {0, 1} or (
+        bracket_set = _first_nonempty(record, "BracketSet")
+        bracket_set_code = _parse_int(bracket_set)
+        if bracket_set_code in {0, 1} or (
             isinstance(bracket_set, str) and "ae" in bracket_set.lower()
         ):
-            direct_exposure = True
+            has_direct_exposure = True
             evidence.append(f"Nikon:BracketSet={bracket_set}")
 
     # Partial / supporting exposure-bracket evidence.
-    shot_number = _int_value(
-        _first(
+    shot_number = _parse_int(
+        _first_nonempty(
             record,
             "BracketShotNumber",
             "ExposureBracketShotNumber",
@@ -289,77 +279,77 @@ def _bracket_exif(
         "BracketIncrement",
     )
     for key in partial_keys:
-        if _is_nonzero_tag(record.get(key)):
-            partial_exposure = True
+        if _is_active_tag_value(record.get(key)):
+            has_partial_exposure = True
             evidence.append(key)
 
     # Distinct non-exposure / exclusion signals (Lesson 6).
     for key in ("FocusBracketing", "FocusBracketingInfo", "FocusBracket"):
-        if _is_nonzero_tag(record.get(key)):
-            focus_bracket = True
+        if _is_active_tag_value(record.get(key)):
+            is_focus_bracket = True
             evidence.append(key)
 
     for key in ("HDR", "HDRInfo", "HDRSetting", "HDRLevel", "MergedImages"):
-        if _is_nonzero_tag(record.get(key)):
-            hdr_or_merged = True
+        if _is_active_tag_value(record.get(key)):
+            is_hdr_or_merged = True
             evidence.append(key)
 
     for key, val in record.items():
-        if key.startswith("WBBracket") and _is_nonzero_tag(val):
-            wb_bracket = True
+        if key.startswith("WBBracket") and _is_active_tag_value(val):
+            is_wb_bracket = True
             evidence.append(key)
 
     if (
         exposure_mode is None
-        and not direct_exposure
-        and not partial_exposure
-        and not focus_bracket
-        and not hdr_or_merged
-        and not wb_bracket
+        and not has_direct_exposure
+        and not has_partial_exposure
+        and not is_focus_bracket
+        and not is_hdr_or_merged
+        and not is_wb_bracket
         and shot_number is None
     ):
         return None
 
     return BracketExif(
         exposure_mode=exposure_mode,
-        direct_exposure_bracket=direct_exposure,
-        partial_exposure_bracket=partial_exposure,
-        focus_bracket=focus_bracket,
-        hdr_or_merged=hdr_or_merged,
-        wb_bracket=wb_bracket,
+        has_direct_exposure_bracket=has_direct_exposure,
+        has_partial_exposure_bracket=has_partial_exposure,
+        is_focus_bracket=is_focus_bracket,
+        is_hdr_or_merged=is_hdr_or_merged,
+        is_wb_bracket=is_wb_bracket,
         shot_number=shot_number,
         evidence_tags=tuple(evidence),
     )
 
 
-def _capture_date(entry: ManifestEntry) -> str | None:
+def _get_capture_date(entry: ManifestEntry) -> str | None:
     if entry.capture_time is None:
         return None
     return entry.capture_time.partition("T")[0]
 
 
-def _date_span(dates: list[str], undated: int) -> str:
+def _format_date_span(dates: list[str], undated_count: int) -> str:
     unique = sorted(set(dates))
     if not unique:
         return "no dates"
     span = unique[0] if len(unique) == 1 else f"{unique[0]} → {unique[-1]}"
-    return f"{span} (+{undated} undated)" if undated else span
+    return f"{span} (+{undated_count} undated)" if undated_count else span
 
 
-def _tree_prefix(dirs: list[tuple[str, ...]], parts: tuple[str, ...]) -> str:
+def _format_tree_prefix(dirs: list[tuple[str, ...]], dir_parts: tuple[str, ...]) -> str:
     prefix = ""
-    for depth, part in enumerate(parts):
+    for depth, part in enumerate(dir_parts):
         siblings = [
-            p[depth] for p in dirs if len(p) > depth and p[:depth] == parts[:depth]
+            p[depth] for p in dirs if len(p) > depth and p[:depth] == dir_parts[:depth]
         ]
-        last = part == max(siblings)
-        prefix += "└── " if last else "├── "
-        if depth < len(parts) - 1:
-            prefix += "    " if last else "│   "
+        is_last = part == max(siblings)
+        prefix += "└── " if is_last else "├── "
+        if depth < len(dir_parts) - 1:
+            prefix += "    " if is_last else "│   "
     return prefix
 
 
-def directory_summary(manifest: list[ManifestEntry], src_dir: Path) -> list[str]:
+def format_directory_summary(manifest: list[ManifestEntry], src_dir: Path) -> list[str]:
     """Folder-structure view: one line per directory with images.
 
     Shows the image count and the capture date (or date range) of that
@@ -376,60 +366,66 @@ def directory_summary(manifest: list[ManifestEntry], src_dir: Path) -> list[str]
     if not dirs or not manifest:
         return []
 
-    labels = ["." if not parts else "/".join(parts) + "/" for parts in dirs]
+    dir_labels = ["." if not parts else "/".join(parts) + "/" for parts in dirs]
     prefixed = [
-        _tree_prefix(dirs, parts) + label
-        for parts, label in zip(dirs, labels, strict=True)
+        _format_tree_prefix(dirs, parts) + dir_label
+        for parts, dir_label in zip(dirs, dir_labels, strict=True)
     ]
     name_width = max(len(line) for line in prefixed)
     count_width = max(len(str(len(by_dir[parts]))) for parts in dirs)
 
     lines = []
-    for parts, label in zip(dirs, prefixed, strict=True):
+    for parts, prefixed_label in zip(dirs, prefixed, strict=True):
         entries = by_dir[parts]
         if not entries:
             lines.append(".")
             continue
-        dates = [date for entry in entries if (date := _capture_date(entry))]
-        undated = len(entries) - len(dates)
-        count = f"{len(entries)} photo{'' if len(entries) == 1 else 's'}"
+        dates = [date for entry in entries if (date := _get_capture_date(entry))]
+        undated_count = len(entries) - len(dates)
+        count_text = f"{len(entries)} photo{'' if len(entries) == 1 else 's'}"
         lines.append(
-            f"{label:<{name_width}}  {count:>{count_width}}  "
-            f"{_date_span(dates, undated)}"
+            f"{prefixed_label:<{name_width}}  {count_text:>{count_width}}  "
+            f"{_format_date_span(dates, undated_count)}"
         )
     return lines
 
 
 def build_manifest(paths: list[str]) -> list[ManifestEntry]:
     """Build the manifest: one entry per file, missing EXIF fields are None."""
-    records = run_exiftool_json(paths)
+    records = fetch_exif_records(paths)
 
     entries = []
     for record in records:
         path = record.get("SourceFile", "")
-        file_type: FileType = _file_type(path)
-        make = _str_value(_first(record, "Make"))
-        model = _str_value(_first(record, "Model"))
+        file_type: FileType = _classify_file_type(path)
+        make = _parse_str(_first_nonempty(record, "Make"))
+        model = _parse_str(_first_nonempty(record, "Model"))
         entries.append(
             ManifestEntry(
                 path=path,
-                capture_time=_iso_capture_time(
-                    _first(record, "DateTimeOriginal", "CreateDate")
+                capture_time=_format_iso_capture_time(
+                    _first_nonempty(record, "DateTimeOriginal", "CreateDate")
                 ),
-                exposure=_float_value(record, "ExposureTime", positive_only=True),
-                exposure_actual=_float_value(
-                    record, "SonyExposureTime2", positive_only=True
+                exposure_seconds=_parse_float(
+                    record, "ExposureTime", require_positive=True
                 ),
-                exposure_compensation=_float_value(
+                actual_exposure_seconds=_parse_float(
+                    record, "SonyExposureTime2", require_positive=True
+                ),
+                exposure_compensation=_parse_float(
                     record, "ExposureCompensation", "ExposureBiasValue"
                 ),
-                iso=_int_value(_first(record, "ISO")),
-                aperture=_aperture_value(record, "FNumber", "ApertureValue"),
+                iso=_parse_int(_first_nonempty(record, "ISO")),
+                aperture=_parse_float(
+                    record, "FNumber", "ApertureValue", require_positive=True
+                ),
                 file_type=file_type,
-                subsec=_subsec_value(_first(record, "SubSecTimeOriginal")),
+                subsec_seconds=_parse_subsec_seconds(
+                    _first_nonempty(record, "SubSecTimeOriginal")
+                ),
                 make=make,
                 model=model,
-                bracket_exif=_bracket_exif(record, make, model),
+                bracket_exif=_extract_bracket_exif(record, make, model),
             )
         )
     return entries

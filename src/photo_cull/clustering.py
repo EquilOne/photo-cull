@@ -1,9 +1,11 @@
 import itertools
 from datetime import datetime, timedelta
 
-from photo_cull.ingest import GroupBasis, ManifestEntry
-
-from .constants import CLOCK_JITTER_TOL, EXPOSURE_ROUNDING_TOL
+from .constants import (
+    CLOCK_JITTER_TOLERANCE_SECONDS,
+    EXPOSURE_ROUNDING_TOLERANCE_RATIO,
+)
+from .ingest import GroupBasis, ManifestEntry
 
 
 class DisjointSet:
@@ -39,69 +41,80 @@ def _entry_sort_key(index: int, entry: ManifestEntry) -> tuple[bool, str, float,
     return (
         entry.capture_time is None,
         entry.capture_time or "",
-        entry.subsec if entry.subsec is not None else float("-inf"),
+        entry.subsec_seconds if entry.subsec_seconds is not None else float("-inf"),
         index,
     )
 
 
-def _hamming_hex(phash_a: str, phash_b: str) -> int:
+def _compute_phash_distance(phash_a: str, phash_b: str) -> int:
     return (int(phash_a, 16) ^ int(phash_b, 16)).bit_count()
 
 
-def _both_direct_bracket_exif(prev: ManifestEntry, curr: ManifestEntry) -> bool:
-    if prev.bracket_exif is None or curr.bracket_exif is None:
+def _are_both_direct_exposure_brackets(
+    prev_entry: ManifestEntry, curr_entry: ManifestEntry
+) -> bool:
+    if prev_entry.bracket_exif is None or curr_entry.bracket_exif is None:
         return False
     return (
-        prev.bracket_exif.direct_exposure_bracket
-        and curr.bracket_exif.direct_exposure_bracket
+        prev_entry.bracket_exif.has_direct_exposure_bracket
+        and curr_entry.bracket_exif.has_direct_exposure_bracket
     )
 
 
-def _capture_moment(entry: ManifestEntry) -> datetime | None:
+def _parse_capture_datetime(entry: ManifestEntry) -> datetime | None:
     if entry.capture_time is None:
         return None
     return datetime.fromisoformat(entry.capture_time) + timedelta(
-        seconds=entry.subsec or 0.0
+        seconds=entry.subsec_seconds or 0.0
     )
 
 
-def _exposure_and_tol(entry: ManifestEntry) -> tuple[float, float]:
-    if entry.exposure_actual is not None and entry.exposure_actual > 0:
-        return entry.exposure_actual, CLOCK_JITTER_TOL
-    if entry.exposure is not None and entry.exposure > 0:
-        return entry.exposure, max(
-            CLOCK_JITTER_TOL, EXPOSURE_ROUNDING_TOL * entry.exposure
+def _get_exposure_with_tolerance(entry: ManifestEntry) -> tuple[float, float]:
+    if entry.actual_exposure_seconds is not None and entry.actual_exposure_seconds > 0:
+        return entry.actual_exposure_seconds, CLOCK_JITTER_TOLERANCE_SECONDS
+    if entry.exposure_seconds is not None and entry.exposure_seconds > 0:
+        return entry.exposure_seconds, max(
+            CLOCK_JITTER_TOLERANCE_SECONDS,
+            EXPOSURE_ROUNDING_TOLERANCE_RATIO * entry.exposure_seconds,
         )
     return 0.0, 0.0
 
 
-def _fits_idle_window(gap: float, exp: float, tol: float, burst_window: float) -> bool:
-    if exp <= 0.0:
+def _fits_idle_window(
+    gap_sec: float,
+    exposure_sec: float,
+    tolerance_sec: float,
+    burst_window_sec: float,
+) -> bool:
+    if exposure_sec <= 0.0:
         return False
-    idle = gap - exp
-    return -tol <= idle <= burst_window + tol
+    idle_sec = gap_sec - exposure_sec
+    return -tolerance_sec <= idle_sec <= burst_window_sec + tolerance_sec
 
 
-def _is_long_exposure_cont(
-    prev: ManifestEntry,
-    curr: ManifestEntry,
-    gap: float,
-    burst_window: float,
+def _is_long_exposure_continuation(
+    prev_entry: ManifestEntry,
+    curr_entry: ManifestEntry,
+    gap_sec: float,
+    burst_window_sec: float,
     hamming_threshold: int,
 ) -> bool:
-    prev_exp, prev_tol = _exposure_and_tol(prev)
-    curr_exp, curr_tol = _exposure_and_tol(curr)
+    prev_exposure, prev_tolerance = _get_exposure_with_tolerance(prev_entry)
+    curr_exposure, curr_tolerance = _get_exposure_with_tolerance(curr_entry)
 
-    timing_ok = _fits_idle_window(
-        gap, prev_exp, prev_tol, burst_window
-    ) or _fits_idle_window(gap, curr_exp, curr_tol, burst_window)
-    if not timing_ok:
+    fits_timing_window = _fits_idle_window(
+        gap_sec, prev_exposure, prev_tolerance, burst_window_sec
+    ) or _fits_idle_window(gap_sec, curr_exposure, curr_tolerance, burst_window_sec)
+    if not fits_timing_window:
         return False
 
-    if prev.phash is not None and curr.phash is not None:
-        if _hamming_hex(prev.phash, curr.phash) <= hamming_threshold:
+    if prev_entry.phash is not None and curr_entry.phash is not None:
+        if (
+            _compute_phash_distance(prev_entry.phash, curr_entry.phash)
+            <= hamming_threshold
+        ):
             return True
-        return _both_direct_bracket_exif(prev, curr)
+        return _are_both_direct_exposure_brackets(prev_entry, curr_entry)
     return True
 
 
@@ -111,36 +124,36 @@ def sort_manifest(manifest: list[ManifestEntry]) -> list[tuple[int, ManifestEntr
 
 def group_time_bursts(
     manifest: list[ManifestEntry],
-    burst_window: float = 1.5,
+    burst_window_sec: float = 1.5,
     hamming_threshold: int = 10,
 ) -> tuple[DisjointSet, list[list[int]]]:
     ordered = sort_manifest(manifest)
-    manifest_set = DisjointSet(len(manifest))
-    moments = [_capture_moment(entry) for _, entry in ordered]
+    disjoint_groups = DisjointSet(len(manifest))
+    moments = [_parse_capture_datetime(entry) for _, entry in ordered]
     for i in range(1, len(ordered)):
         prev_idx, prev_entry = ordered[i - 1]
         curr_idx, curr_entry = ordered[i]
-        previous, current = moments[i - 1], moments[i]
-        if current is None or previous is None:
+        prev_moment, curr_moment = moments[i - 1], moments[i]
+        if curr_moment is None or prev_moment is None:
             continue
-        gap = (current - previous).total_seconds()
-        if gap <= burst_window or _is_long_exposure_cont(
-            prev_entry, curr_entry, gap, burst_window, hamming_threshold
+        gap_sec = (curr_moment - prev_moment).total_seconds()
+        if gap_sec <= burst_window_sec or _is_long_exposure_continuation(
+            prev_entry, curr_entry, gap_sec, burst_window_sec, hamming_threshold
         ):
-            manifest_set.union(prev_idx, curr_idx)
-    return manifest_set, manifest_set.subsets()
+            disjoint_groups.union(prev_idx, curr_idx)
+    return disjoint_groups, disjoint_groups.subsets()
 
 
-def link_phash(
+def merge_bursts_by_phash(
     manifest: list[ManifestEntry],
-    manifest_set: DisjointSet,
+    disjoint_groups: DisjointSet,
     time_bursts: list[list[int]],
     hamming_threshold: int = 10,
 ) -> tuple[DisjointSet, list[tuple[int, int, int]]]:
     phash_links: list[tuple[int, int, int]] = []
     for i in range(len(time_bursts)):
         for j in range(i + 1, len(time_bursts)):
-            if manifest_set.find(time_bursts[i][0]) == manifest_set.find(
+            if disjoint_groups.find(time_bursts[i][0]) == disjoint_groups.find(
                 time_bursts[j][0]
             ):
                 continue
@@ -148,20 +161,20 @@ def link_phash(
                 hash_a, hash_b = manifest[a].phash, manifest[b].phash
                 if hash_a is None or hash_b is None:
                     continue
-                dist = _hamming_hex(hash_a, hash_b)
+                dist = _compute_phash_distance(hash_a, hash_b)
                 if dist <= hamming_threshold:
-                    manifest_set.union(a, b)
+                    disjoint_groups.union(a, b)
                     phash_links.append((a, b, dist))
                     break
-    return manifest_set, phash_links
+    return disjoint_groups, phash_links
 
 
 def assign_groups(
     manifest: list[ManifestEntry],
-    manifest_set: DisjointSet,
+    disjoint_groups: DisjointSet,
     phash_links: list[tuple[int, int, int]],
 ) -> list[list[int]]:
-    groups = manifest_set.subsets()
+    groups = disjoint_groups.subsets()
 
     def group_sort_key(group: list[int]) -> tuple[bool, str, float, int]:
         keys = []
@@ -170,9 +183,9 @@ def assign_groups(
         return min(keys)
 
     sorted_groups = sorted(groups, key=group_sort_key)
-    phash_roots: set[int] = {manifest_set.find(a) for a, _, _ in phash_links}
+    phash_roots: set[int] = {disjoint_groups.find(a) for a, _, _ in phash_links}
     for group_id, group in enumerate(sorted_groups):
-        if manifest_set.find(group[0]) in phash_roots:
+        if disjoint_groups.find(group[0]) in phash_roots:
             basis = GroupBasis.PHASH
         elif len(group) > 1:
             basis = GroupBasis.TIME

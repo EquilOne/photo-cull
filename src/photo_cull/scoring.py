@@ -8,87 +8,87 @@ from statistics import median
 
 import imagehash
 import numpy as np
-import rawpy as rp
+import rawpy
 from numpy.typing import NDArray
 from PIL import Image, ImageOps
 from PIL.Image import Resampling
 
-from .constants import RAW_PARAMS, THUMBNAIL_SIZE
+from .constants import PREVIEW_MAX_SIZE_PX, RAW_POSTPROCESS_PARAMS
 from .ingest import FileType, ManifestEntry, ReviewFlag, ScoreStatus
 
-__all__ = ["ManifestEntry"]
 
-
-class PreviewFailure(Exception):
+class PreviewDecodeError(Exception):
     """A file could not be turned into a preview."""
 
 
-class TileMetrics(StrEnum):
-    T_LAP_VAR = "t_lap_var"
-    TEN_TOTAL = "ten_total"
-    HORIZ_STRENGTH = "horiz_strength"
-    VERT_STRENGTH = "vert_strength"
+class TileMetric(StrEnum):
+    LAPLACIAN_VARIANCE = "laplacian_variance"
+    TENENGRAD_TOTAL = "tenengrad_total"
+    TENENGRAD_HORIZONTAL = "tenengrad_horizontal"
+    TENENGRAD_VERTICAL = "tenengrad_vertical"
 
 
-def decode_raw(file: ManifestEntry) -> Image.Image:
+def decode_raw_preview(entry: ManifestEntry) -> Image.Image:
     try:
-        with rp.imread(file.path) as raw:
-            thumb: rp.Thumbnail = raw.extract_thumb()
-    except (rp.LibRawNoThumbnailError, rp.LibRawUnsupportedThumbnailError):
+        with rawpy.imread(entry.path) as raw:
+            thumb: rawpy.Thumbnail = raw.extract_thumb()
+    except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
         try:
-            with rp.imread(file.path) as raw:
-                rgb: NDArray = raw.postprocess(params=RAW_PARAMS)
-        except (rp.LibRawError, OSError) as e:
-            raise PreviewFailure(f"Image decode failed: {e}") from e
+            with rawpy.imread(entry.path) as raw:
+                rgb: NDArray = raw.postprocess(params=RAW_POSTPROCESS_PARAMS)
+        except (rawpy.LibRawError, OSError) as e:
+            raise PreviewDecodeError(f"Image decode failed: {e}") from e
         return Image.fromarray(rgb).convert("L")
-    data = thumb.data
-    if isinstance(data, bytes):
+    thumb_data = thumb.data
+    if isinstance(thumb_data, bytes):
         try:
-            with Image.open(io.BytesIO(data)) as img:
+            with Image.open(io.BytesIO(thumb_data)) as img:
                 return ImageOps.exif_transpose(img).convert("L")
         except OSError as e:
-            raise PreviewFailure(f"Failed to create image preview: {e}") from e
-    return Image.fromarray(data).convert("L")
+            raise PreviewDecodeError(f"Failed to create image preview: {e}") from e
+    return Image.fromarray(thumb_data).convert("L")
 
 
-def to_preview(entry: ManifestEntry) -> Image.Image:
+def load_preview(entry: ManifestEntry) -> Image.Image:
     if entry.file_type is FileType.RAW:
-        img = decode_raw(entry)
-        img.thumbnail(THUMBNAIL_SIZE, Resampling.LANCZOS)
+        img = decode_raw_preview(entry)
+        img.thumbnail(PREVIEW_MAX_SIZE_PX, Resampling.LANCZOS)
         return img
     elif entry.file_type is FileType.JPEG:
         try:
             with Image.open(entry.path) as img:
                 img_gray = ImageOps.exif_transpose(img).convert("L")
-                img_gray.thumbnail(THUMBNAIL_SIZE, Resampling.LANCZOS)
+                img_gray.thumbnail(PREVIEW_MAX_SIZE_PX, Resampling.LANCZOS)
                 return img_gray
         except OSError as e:
-            raise PreviewFailure(f"Failed to create image preview: {e}") from e
+            raise PreviewDecodeError(f"Failed to create image preview: {e}") from e
 
     else:
-        raise PreviewFailure(f"{entry.file_type} cannot be turned into a image preview")
+        raise PreviewDecodeError(
+            f"{entry.file_type} cannot be turned into a image preview"
+        )
 
 
-def global_sharpness(
-    tile_lap_scores: tuple[float, ...],
+def compute_global_sharpness(
+    tile_laplacian_variances: tuple[float, ...],
 ) -> float:
-    return float(median(tile_lap_scores))
+    return float(median(tile_laplacian_variances))
 
 
-def tile_laplacian_variance(t_lum_float: np.ndarray) -> float:
-    ctr_luma = t_lum_float[1:-1, 1:-1]
-    lap_resps = (
-        4 * ctr_luma
-        - t_lum_float[:-2, 1:-1]
-        - t_lum_float[2:, 1:-1]
-        - t_lum_float[1:-1, :-2]
-        - t_lum_float[1:-1, 2:]
+def compute_tile_laplacian_variance(tile_luma: np.ndarray) -> float:
+    center_luma = tile_luma[1:-1, 1:-1]
+    laplacian_responses = (
+        4 * center_luma
+        - tile_luma[:-2, 1:-1]
+        - tile_luma[2:, 1:-1]
+        - tile_luma[1:-1, :-2]
+        - tile_luma[1:-1, 2:]
     )
-    return float(lap_resps.var())
+    return float(laplacian_responses.var())
 
 
-def tile_tenengrad(t_lum_float: np.ndarray) -> tuple[float, float, float]:
-    vert_grad, horiz_grad = np.gradient(t_lum_float)
+def compute_tile_tenengrad(tile_luma: np.ndarray) -> tuple[float, float, float]:
+    vert_grad, horiz_grad = np.gradient(tile_luma)
     grad_mag_sq = horiz_grad**2 + vert_grad**2
     total = float(grad_mag_sq.mean())
     horiz_strength = float((horiz_grad**2).mean())
@@ -96,46 +96,47 @@ def tile_tenengrad(t_lum_float: np.ndarray) -> tuple[float, float, float]:
     return total, horiz_strength, vert_strength
 
 
-def tile_metrics(
-    pv_luma: np.ndarray,
+def compute_tile_metrics(
+    preview_luma: np.ndarray,
 ) -> (
     tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], tuple[float, ...]]
     | None
 ):
-    img_h, img_w = pv_luma.shape
-    tile_h, tile_w = img_h // 3, img_w // 3
-    if tile_h < 3 or tile_w < 3:
+    image_height, image_width = preview_luma.shape
+    tile_height, tile_width = image_height // 3, image_width // 3
+    if tile_height < 3 or tile_width < 3:
         return None
-    t_lap_vars: list[float] = []
-    ten_totals: list[float] = []
-    ten_hstrengths: list[float] = []
-    ten_vstrengths: list[float] = []
-    for t_row in range(3):
-        for t_col in range(3):
-            r0 = t_row * tile_h
-            r1 = (t_row + 1) * tile_h if t_row < 2 else img_h
-            c0 = t_col * tile_w
-            c1 = (t_col + 1) * tile_w if t_col < 2 else img_w
-            t_luma = pv_luma[r0:r1, c0:c1]
-            t_lum_float = t_luma.astype(np.float32)
-            ten_total, horiz_strength, vert_strength = tile_tenengrad(t_lum_float)
-            t_lap_vars.append(tile_laplacian_variance(t_lum_float))
-            ten_totals.append(ten_total)
-            ten_hstrengths.append(horiz_strength)
-            ten_vstrengths.append(vert_strength)
+    laplacian_variances: list[float] = []
+    tenengrad_totals: list[float] = []
+    horiz_strengths: list[float] = []
+    vert_strengths: list[float] = []
+    for tile_row in range(3):
+        for tile_col in range(3):
+            r0 = tile_row * tile_height
+            r1 = (tile_row + 1) * tile_height if tile_row < 2 else image_height
+            c0 = tile_col * tile_width
+            c1 = (tile_col + 1) * tile_width if tile_col < 2 else image_width
+            tile_luma = preview_luma[r0:r1, c0:c1].astype(np.float32)
+            tenengrad_total, horiz_strength, vert_strength = compute_tile_tenengrad(
+                tile_luma
+            )
+            laplacian_variances.append(compute_tile_laplacian_variance(tile_luma))
+            tenengrad_totals.append(tenengrad_total)
+            horiz_strengths.append(horiz_strength)
+            vert_strengths.append(vert_strength)
 
     return (
-        tuple(t_lap_vars),
-        tuple(ten_totals),
-        tuple(ten_hstrengths),
-        tuple(ten_vstrengths),
+        tuple(laplacian_variances),
+        tuple(tenengrad_totals),
+        tuple(horiz_strengths),
+        tuple(vert_strengths),
     )
 
 
-def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
+def apply_exposure_metrics(entry: ManifestEntry, pixels: NDArray) -> float:
     median_luma = float(np.median(pixels))
     entry.preview_median_luma = median_luma
-    entry.ev_est = estimate_ev(median_luma)
+    entry.estimated_ev = estimate_ev(median_luma)
     near_black = float(np.mean(pixels <= 2))
     near_white = float(np.mean(pixels >= 253))
     entry.preview_near_black_fraction = near_black
@@ -143,14 +144,14 @@ def calc_exposure_fit(entry: ManifestEntry, pixels: NDArray) -> float:
 
     flags: frozenset[ReviewFlag] = entry.review_flags or frozenset()
     if near_black >= 0.30:
-        flags = flags.union({ReviewFlag.RNBLACK})
+        flags = flags.union({ReviewFlag.NEAR_BLACK})
     if near_white >= 0.30:
-        flags = flags.union({ReviewFlag.RNWHITE})
+        flags = flags.union({ReviewFlag.NEAR_WHITE})
     entry.review_flags = flags
 
-    fit = 0.8 if near_black >= 0.50 or near_white >= 0.50 else 1.0
-    entry.exposure_fit = fit
-    return fit
+    exposure_fit = 0.8 if near_black >= 0.50 or near_white >= 0.50 else 1.0
+    entry.exposure_fit = exposure_fit
+    return exposure_fit
 
 
 def estimate_ev(median_luma: float) -> float:
@@ -164,46 +165,36 @@ def percentile_ranks(values: np.ndarray) -> np.ndarray:
     return ranks / max(len(values) - 1, 1)
 
 
-def score_imgs(manifest: list[ManifestEntry]) -> list[ManifestEntry]:
-    scored_manifest = []
+def score_manifest(manifest: list[ManifestEntry]) -> None:
+    """Score each manifest entry in place."""
     for entry in manifest:
         if entry.file_type is FileType.OTHER:
             entry.score_status = ScoreStatus.UNSCORED
-            entry.unscorable_reason = (
-                f"Unsupported file type: {Path(entry.path).suffix}"
-            )
-            scored_manifest.append(entry)
+            entry.unscored_reason = f"Unsupported file type: {Path(entry.path).suffix}"
             continue
         try:
-            img_prev = to_preview(entry)
-        except PreviewFailure as e:
+            preview_image = load_preview(entry)
+        except PreviewDecodeError as e:
             entry.score_status = ScoreStatus.UNSCORED
-            entry.unscorable_reason = f"Image could not be scored: {e}"
-            scored_manifest.append(entry)
+            entry.unscored_reason = f"Image could not be scored: {e}"
             continue
-        pixels = np.asarray(img_prev, dtype=np.float32)
-        exposure_fit: float = calc_exposure_fit(entry, pixels)
-        t_metrics = tile_metrics(pixels)
-        if t_metrics is None:
+        pixels = np.asarray(preview_image, dtype=np.float32)
+        exposure_fit: float = apply_exposure_metrics(entry, pixels)
+        metrics = compute_tile_metrics(pixels)
+        if metrics is None:
             entry.score_status = ScoreStatus.UNSCORED
-            entry.unscorable_reason = (
-                "Image could not be scored: image size is too small"
-            )
-            scored_manifest.append(entry)
+            entry.unscored_reason = "Image could not be scored: image size is too small"
             continue
 
         (
-            entry.tile_laplacian_var,
-            entry.tile_tenengrad_total,
-            entry.tenengrad_horiz_strength,
-            entry.tenengrad_vert_strength,
-        ) = t_metrics
-        sharpness = global_sharpness(entry.tile_laplacian_var)
+            entry.tile_laplacian_variances,
+            entry.tile_tenengrad_totals,
+            entry.tile_tenengrad_horiz_strengths,
+            entry.tile_tenengrad_vert_strengths,
+        ) = metrics
+        sharpness = compute_global_sharpness(entry.tile_laplacian_variances)
         composite_score: float = sharpness * exposure_fit
         entry.composite_score = composite_score
         entry.score_status = ScoreStatus.SCORED
         entry.sharpness = sharpness
-        entry.phash = str(imagehash.phash(img_prev, hash_size=8))
-
-        scored_manifest.append(entry)
-    return scored_manifest
+        entry.phash = str(imagehash.phash(preview_image, hash_size=8))
