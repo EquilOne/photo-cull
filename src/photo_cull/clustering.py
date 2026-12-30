@@ -1,14 +1,15 @@
 import itertools
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from statistics import median
+from statistics import correlation, median
 
 from .constants import (
     CLOCK_JITTER_TOLERANCE_SECONDS,
     EXPOSURE_ROUNDING_TOLERANCE_RATIO,
 )
-from .ingest import EvSource, GroupBasis, ManifestEntry
+from .ingest import BracketVerdict, EvSource, GroupBasis, ManifestEntry, ReviewReason
 
 
 class DisjointSet:
@@ -17,12 +18,10 @@ class DisjointSet:
         self.size: dict[int, int] = {i: 1 for i in range(n)}
 
     def find(self, x: int) -> int:
-        root = x
-        while self.parent[root] != root:
-            root = self.parent[root]
-        while self.parent[x] != root:
-            self.parent[x], x = root, self.parent[x]
-        return root
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
 
     def union(self, a: int, b: int) -> None:
         root_a, root_b = self.find(a), self.find(b)
@@ -42,6 +41,33 @@ class DisjointSet:
 
 def sort_manifest(manifest: list[ManifestEntry]) -> list[tuple[int, ManifestEntry]]:
     return sorted(enumerate(manifest), key=lambda pair: _entry_sort_key(*pair))
+
+
+def sharpness_percentile_ranks(values: Sequence[float | None]) -> list[float | None]:
+    ranks: list[float | None] = [None] * len(values)
+    valid = [
+        (idx, val)
+        for idx, val in enumerate(values)
+        if val is not None and math.isfinite(val)
+    ]
+    n = len(valid)
+    if n == 0:
+        return ranks
+    if n == 1:
+        ranks[valid[0][0]] = 0.5
+        return ranks
+    valid.sort(key=lambda pair: pair[1])
+    start = 0
+    while start < n:
+        end = start
+        while end + 1 < n and valid[end + 1][1] == valid[start][1]:
+            end += 1
+        tie_run = valid[start : end + 1]
+        percentile = ((start + end) / 2.0) / (n - 1)
+        for idx, _ in tie_run:
+            ranks[idx] = percentile
+        start = end + 1
+    return ranks
 
 
 def group_time_bursts(
@@ -125,6 +151,99 @@ class _ExposureExifSummary:
     has_exclusion: bool
     all_direct_exposure: bool
     any_exposure_exif: bool
+
+
+def _has_flat_sharpness(
+    entries: list[ManifestEntry],
+    *,
+    max_relative_spread: float = 0.15,
+    min_tile_rank_corr: float = 0.50,
+) -> bool:
+    unclipped = [
+        e
+        for e in entries
+        if (e.preview_near_black_fraction or 0.0) < 0.50
+        and (e.preview_near_white_fraction or 0.0) < 0.50
+    ]
+    candidates = unclipped if len(unclipped) >= 2 else entries
+    if len(candidates) < 2:
+        return False
+    tile_frame_variances = [
+        c.tile_laplacian_variances
+        for c in candidates
+        if c.tile_laplacian_variances is not None
+    ]
+    if len(tile_frame_variances) == len(candidates):
+        ranked_frames: list[list[float]] = []
+        for tiles in tile_frame_variances:
+            ranked = [r for r in sharpness_percentile_ranks(tiles) if r is not None]
+            if len(ranked) == len(tiles) and len(set(ranked)) > 1:
+                ranked_frames.append(ranked)
+        if len(ranked_frames) == len(candidates):
+            corrs = [
+                correlation(a, b) for a, b in itertools.combinations(ranked_frames, 2)
+            ]
+            return median(corrs) >= min_tile_rank_corr
+    sharpness_fallbacks = [
+        c.sharpness
+        for c in candidates
+        if c.sharpness is not None and math.isfinite(c.sharpness)
+    ]
+    if len(sharpness_fallbacks) != len(candidates):
+        return False
+    best = max(sharpness_fallbacks)
+    if best <= 0:
+        return False
+    return (best - min(sharpness_fallbacks)) / best <= max_relative_spread
+
+
+def _classify_exposure_burst(
+    entries: list[ManifestEntry],
+    *,
+    min_photos: int = 3,
+    max_relative_spread: float = 0.15,
+    min_tile_rank_corr: float = 0.50,
+) -> tuple[BracketVerdict | None, ReviewReason | None]:
+    if len(entries) < 2:
+        return (None, None)
+    exif = _summarize_exposure_exif(entries)
+    ev_source, ev_values = _choose_ev_source(entries)
+    if exif.has_exclusion:
+        if exif.any_exposure_exif:
+            return (None, ReviewReason.BEHAVIOR_INCONCLUSIVE)
+        return (None, None)
+    if len(entries) == 2:
+        has_distinct_ev = (
+            ev_values is not None and abs(ev_values[1] - ev_values[0]) >= 0.3
+        )
+        if exif.any_exposure_exif or has_distinct_ev:
+            return None, ReviewReason.NEAR_BRACKET_2FRAME
+        return None, None
+    if len(entries) < min_photos:
+        return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+    has_ladder = (
+        ev_source is not None
+        and ev_values is not None
+        and _is_geometric_ladder(ev_values, source=ev_source, min_photos=min_photos)
+    )
+    is_flat = _has_flat_sharpness(
+        entries,
+        max_relative_spread=max_relative_spread,
+        min_tile_rank_corr=min_tile_rank_corr,
+    )
+    if exif.all_direct_exposure:
+        if has_ladder and is_flat:
+            return BracketVerdict.EXPOSURE, None
+        return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+    if exif.any_exposure_exif:
+        if has_ladder and is_flat and not _is_iso_only_change(entries):
+            return BracketVerdict.EXPOSURE, None
+        return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+    if has_ladder:
+        if _is_iso_only_change(entries) or not is_flat:
+            return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+        return BracketVerdict.EXPOSURE, None
+    return None, None
 
 
 def _summarize_exposure_exif(entries: list[ManifestEntry]) -> _ExposureExifSummary:
