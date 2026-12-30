@@ -158,13 +158,6 @@ def estimate_ev(median_luma: float) -> float:
     return math.log2((median_luma + 1.0) / 128.0)
 
 
-def percentile_ranks(values: np.ndarray) -> np.ndarray:
-    order = np.argsort(values)
-    ranks = np.empty_like(order, dtype=np.float64)
-    ranks[order] = np.arange(len(values))
-    return ranks / max(len(values) - 1, 1)
-
-
 def score_manifest(manifest: list[ManifestEntry]) -> None:
     """Score each manifest entry in place."""
     for entry in manifest:
