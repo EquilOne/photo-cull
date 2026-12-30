@@ -17,6 +17,7 @@ photo-cull = "photo_cull:main"
 
 [dependency-groups]
 dev = [
+  "pytest>=9.2.0",
   "ruff>=0.17.6",
   "ty>=0.0.109",
 ]
@@ -32,6 +33,9 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.ty.environment]
 python-version = "3.13"
