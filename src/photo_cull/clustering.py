@@ -248,18 +248,27 @@ def _classify_exposure_burst(
 
 def _relative_setting(entry: ManifestEntry) -> float | None:
     """Return the log exposure setting without intermediate overflow."""
-    values = (entry.exposure_seconds, entry.iso, entry.aperture)
-    try:
-        if any(
-            value is None or value <= 0 or not math.isfinite(value) for value in values
-        ):
-            return None
-        exposure, iso, aperture = values
-        if exposure is None or iso is None or aperture is None:
-            return None
-        return math.log2(exposure) + math.log2(iso) - 2 * math.log2(aperture)
-    except (OverflowError, ValueError):
+    exposure = (
+        entry.actual_exposure_seconds
+        if entry.actual_exposure_seconds is not None
+        and math.isfinite(entry.actual_exposure_seconds)
+        and entry.actual_exposure_seconds > 0
+        else entry.exposure_seconds
+    )
+    iso = entry.iso
+    aperture = entry.aperture
+    if exposure is None or iso is None or aperture is None:
         return None
+    if (
+        not math.isfinite(exposure)
+        or not math.isfinite(iso)
+        or not math.isfinite(aperture)
+        or exposure <= 0
+        or iso <= 0
+        or aperture <= 0
+    ):
+        return None
+    return math.log2(exposure) + math.log2(iso) - 2 * math.log2(aperture)
 
 
 def _has_constant_ev(settings: Sequence[float], tolerance: float) -> bool:
@@ -267,16 +276,18 @@ def _has_constant_ev(settings: Sequence[float], tolerance: float) -> bool:
     return bool(settings) and max(settings) - min(settings) <= tolerance
 
 
-def _is_non_decreasing(values: Sequence[float]) -> bool:
-    return all(a <= b for a, b in itertools.pairwise(values))
+def _is_approx_non_decreasing(values: Sequence[float], tolerance: float) -> bool:
+    return all(b >= a - tolerance for a, b in itertools.pairwise(values))
 
 
-def _is_non_increasing(values: Sequence[float]) -> bool:
-    return all(a >= b for a, b in itertools.pairwise(values))
+def _is_approx_non_increasing(values: Sequence[float], tolerance: float) -> bool:
+    return all(b <= a + tolerance for a, b in itertools.pairwise(values))
 
 
 def _unimodal_peak_index(
-    curve: Sequence[float], min_relative_prominence: float
+    curve: Sequence[float],
+    min_relative_prominence: float,
+    monotonicity_tolerance: float = 0.03,
 ) -> int | None:
     """Find a unique, sufficiently prominent peak, including endpoints."""
     if len(curve) < 2:
@@ -285,9 +296,10 @@ def _unimodal_peak_index(
     if peak <= 0 or curve.count(peak) != 1:
         return None
     index = curve.index(peak)
-    if not _is_non_decreasing(curve[: index + 1]) or not _is_non_increasing(
-        curve[index:]
-    ):
+    step_tol = peak * monotonicity_tolerance
+    if not _is_approx_non_decreasing(
+        curve[: index + 1], step_tol
+    ) or not _is_approx_non_increasing(curve[index:], step_tol):
         return None
     if index == 0:
         valley = min(curve[1:])
@@ -298,8 +310,8 @@ def _unimodal_peak_index(
     return index if (peak - valley) / peak >= min_relative_prominence else None
 
 
-def anisotropy_ratio(horizontal: float, vertical: float) -> float:
-    """Return directional strength relative to its weaker axis."""
+def _anisotropy_ratio(horizontal: float, vertical: float) -> float:
+    """Return unsigned directional strength relative to the weaker axis."""
     return max(horizontal, vertical) / max(min(horizontal, vertical), 1e-12)
 
 
@@ -339,7 +351,7 @@ def _has_directional_motion(
     motion_sharpness_drop_ratio: float,
     min_motion_tiles: int,
 ) -> bool:
-    """Compare each frame against same-tile directional and sharpness medians."""
+    """Compare each frame against same-tile directed ratio and sharpness medians."""
     counts = [0] * len(entries)
     for tile in range(9):
         observations: list[tuple[int, float, float]] = []
@@ -347,11 +359,15 @@ def _has_directional_motion(
             horizontal = _tile_value(entry.tile_tenengrad_horiz_strengths, tile)
             vertical = _tile_value(entry.tile_tenengrad_vert_strengths, tile)
             lap = _tile_value(entry.tile_laplacian_variances, tile)
-            if horizontal is not None and vertical is not None and lap is not None:
-                observations.append(
-                    (index, anisotropy_ratio(horizontal, vertical), lap)
-                )
-        if not observations:
+            if (
+                horizontal is not None
+                and vertical is not None
+                and lap is not None
+                and (horizontal > 0 or vertical > 0)
+            ):
+                directed_ratio = max(horizontal, 1e-12) / max(vertical, 1e-12)
+                observations.append((index, directed_ratio, lap))
+        if len(observations) < 3:
             continue
         baseline_ratio = median(ratio for _, ratio, _ in observations)
         baseline_lap = median(lap for _, _, lap in observations)
@@ -377,11 +393,13 @@ def _classify_focus_burst(
     *,
     min_photos: int = 3,
     constant_ev_tolerance: float = 0.3,
+    preview_ev_tolerance: float = 0.5,
     min_informative_tiles: int = 3,
     tile_peak_relative_prominence: float = 0.10,
+    monotonicity_tolerance: float = 0.03,
     anisotropy_shift_factor: float = 2.0,
     motion_sharpness_drop_ratio: float = 0.2,
-    min_motion_tiles: int = 1,
+    min_motion_tiles: int = 2,
 ) -> tuple[BracketVerdict | None, ReviewReason | None]:
     """Classify one original time burst without modifying its entries."""
     if len(entries) < 2:
@@ -389,42 +407,36 @@ def _classify_focus_burst(
     ordered = [entry for _, entry in sort_manifest(entries)]
     curves = _focus_curves(ordered, tile_peak_relative_prominence)
     peaks = [
-        _unimodal_peak_index(curve, tile_peak_relative_prominence) for curve in curves
+        _unimodal_peak_index(
+            curve, tile_peak_relative_prominence, monotonicity_tolerance
+        )
+        for curve in curves
     ]
     valid_peaks = [peak for peak in peaks if peak is not None]
     focus_flags = [
         bool(entry.bracket_exif and entry.bracket_exif.is_focus_bracket)
         for entry in ordered
     ]
+
+    has_exclusion = any(
+        entry.bracket_exif
+        and (entry.bracket_exif.is_hdr_or_merged or entry.bracket_exif.is_wb_bracket)
+        for entry in ordered
+    ) or all(
+        entry.bracket_exif and entry.bracket_exif.has_direct_exposure_bracket
+        for entry in ordered
+    )
+    if has_exclusion:
+        if any(focus_flags):
+            return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+        return None, None
+
     if len(entries) == 2:
-        tile_lengths = {
-            len(entry.tile_laplacian_variances)
-            for entry in ordered
-            if entry.tile_laplacian_variances is not None
-        }
-        if (
-            any(focus_flags)
-            or len(tile_lengths) > 1
-            or not _has_flat_sharpness(ordered)
-            or len(set(valid_peaks)) >= 2
-        ):
+        if any(focus_flags) or len(set(valid_peaks)) >= 2:
             return None, ReviewReason.NEAR_BRACKET_2FRAME
         return None, None
 
-    if (
-        any(
-            entry.bracket_exif
-            and (
-                entry.bracket_exif.is_hdr_or_merged or entry.bracket_exif.is_wb_bracket
-            )
-            for entry in ordered
-        )
-        or (any(focus_flags) and not all(focus_flags))
-        or all(
-            entry.bracket_exif and entry.bracket_exif.has_direct_exposure_bracket
-            for entry in ordered
-        )
-    ):
+    if any(focus_flags) and not all(focus_flags):
         return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
 
     if _has_directional_motion(
@@ -440,12 +452,21 @@ def _classify_focus_burst(
         if entry.exposure_compensation is not None
         and math.isfinite(entry.exposure_compensation)
     ]
+    estimated_evs = [
+        entry.estimated_ev
+        for entry in ordered
+        if entry.estimated_ev is not None and math.isfinite(entry.estimated_ev)
+    ]
     reliable_exposure = (
         len(valid_settings) == len(ordered)
         and _has_constant_ev(valid_settings, constant_ev_tolerance)
         and (
             len(compensations) != len(ordered)
             or _has_constant_ev(compensations, constant_ev_tolerance)
+        )
+        and (
+            len(estimated_evs) != len(ordered)
+            or _has_constant_ev(estimated_evs, preview_ev_tolerance)
         )
         and all(
             not (
@@ -463,7 +484,20 @@ def _classify_focus_burst(
         and len(set(valid_peaks)) >= 2
     ):
         return BracketVerdict.FOCUS, None
-    if all(focus_flags) or valid_peaks or len(curves) >= min_informative_tiles:
+
+    strong_non_unimodal = sum(
+        1
+        for curve, peak in zip(curves, peaks, strict=True)
+        if peak is None and (max(curve) - min(curve)) / max(curve) >= 0.50
+    )
+    has_sweep_candidate = (
+        len(valid_peaks) >= min_informative_tiles and len(set(valid_peaks)) >= 2
+    )
+    if (
+        all(focus_flags)
+        or has_sweep_candidate
+        or strong_non_unimodal >= min_informative_tiles
+    ):
         return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
     return None, None
 
