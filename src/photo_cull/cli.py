@@ -4,6 +4,7 @@ import sys
 import time
 from pathlib import Path
 
+from .clustering import ClusterSummary, cluster_manifest
 from .constants import IMAGE_EXTENSIONS
 from .exiftool import ExiftoolNotFoundError
 from .ingest import (
@@ -12,7 +13,7 @@ from .ingest import (
     build_manifest,
     format_directory_summary,
 )
-from .log import write_run_log
+from .log import format_group_summary_lines, write_run_log
 from .scoring import score_manifest
 
 
@@ -58,6 +59,7 @@ def print_manifest_report(
     src_dir: Path,
     verbose: bool = False,
     scored: bool = False,
+    cluster_summary: ClusterSummary | None = None,
 ) -> None:
     if scored:
         print(f"Scored run manifest contains {len(manifest)} photos")
@@ -65,6 +67,11 @@ def print_manifest_report(
         print(f"Dry run manifest contains {len(manifest)} photos")
     for line in format_directory_summary(manifest, src_dir):
         print(line)
+
+    if cluster_summary is not None and cluster_summary.groups:
+        print()
+        for line in format_group_summary_lines(cluster_summary):
+            print(line)
 
     if verbose:
         for entry in manifest:
@@ -81,11 +88,19 @@ def print_manifest_report(
                 and entry.composite_score is not None
             ):
                 block += f"\nSupported format: {entry.is_supported_format}\n"
-                block += f"Score: {round(entry.composite_score, 1)}\n"
+                block += f"Score: {round(entry.composite_score, 1)}"
             elif entry.score_status is ScoreStatus.UNSCORED:
-                block += f"\nImage was not scored: {entry.unscored_reason}\n"
+                block += f"\nImage was not scored: {entry.unscored_reason}"
             else:
-                block += f"\nSupported format: {entry.is_supported_format}\n"
+                block += f"\nSupported format: {entry.is_supported_format}"
+            if cluster_summary is not None:
+                block += (
+                    f"\nGroup ID: {entry.group_id}\n"
+                    f"Group basis: {entry.group_basis or 'singleton'}\n"
+                    f"Bracket verdict: {entry.bracket_verdict or 'none'}\n"
+                    f"Review reason: {entry.review_reason or 'none'}"
+                )
+            block += "\n"
             print(block)
 
 
@@ -116,11 +131,15 @@ def main() -> None:
         sys.exit(0)
 
     score_manifest(manifest)
-    print_manifest_report(manifest, src_dir, args.verbose, scored=True)
+    cluster_summary = cluster_manifest(manifest)
+    print_manifest_report(
+        manifest, src_dir, args.verbose, scored=True, cluster_summary=cluster_summary
+    )
     write_run_log(
         manifest,
         src_dir,
         args,
         scored=True,
         elapsed_seconds=time.perf_counter() - start_time,
+        cluster_summary=cluster_summary,
     )

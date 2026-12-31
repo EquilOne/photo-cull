@@ -1,6 +1,6 @@
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import correlation, median
@@ -10,6 +10,13 @@ from .constants import (
     EXPOSURE_ROUNDING_TOLERANCE_RATIO,
 )
 from .ingest import BracketVerdict, EvSource, GroupBasis, ManifestEntry, ReviewReason
+
+REVIEW_REASON_PRECEDENCE: tuple[ReviewReason, ...] = (
+    ReviewReason.NEAR_BRACKET_2FRAME,
+    ReviewReason.MOTION_BLUR,
+    ReviewReason.BEHAVIOR_INCONCLUSIVE,
+    ReviewReason.SHARPNESS_MARGIN,
+)
 
 
 class DisjointSet:
@@ -37,6 +44,100 @@ class DisjointSet:
         for i in self.parent:
             groups.setdefault(self.find(i), []).append(i)
         return list(groups.values())
+
+
+@dataclass(frozen=True)
+class GroupSummary:
+    group_id: int
+    basis: GroupBasis | None
+    member_indices: tuple[int, ...]
+    bracket_verdicts: tuple[BracketVerdict, ...]
+    review_reasons: frozenset[ReviewReason]
+    primary_review_reason: ReviewReason | None
+    sharpness_margin: float | None
+
+
+@dataclass(frozen=True)
+class ClusterSummary:
+    groups: tuple[GroupSummary, ...]
+    phash_links: tuple[tuple[int, int, int], ...]
+
+
+def cluster_manifest(
+    manifest: list[ManifestEntry],
+    *,
+    burst_window_sec: float = 1.5,
+    hamming_threshold: int = 10,
+    exposure_bracket_min_photos: int = 3,
+    sharpness_margin_threshold: float = 0.10,
+) -> ClusterSummary:
+    if not manifest:
+        return ClusterSummary(groups=(), phash_links=())
+    for entry in manifest:
+        _reset_clustering_fields(entry)
+    disjoint_groups, time_bursts = group_time_bursts(
+        manifest,
+        burst_window_sec=burst_window_sec,
+        hamming_threshold=hamming_threshold,
+    )
+    for burst_indicies in time_bursts:
+        burst_entries = [manifest[idx] for idx in burst_indicies]
+        exposure_result, focus_result = (
+            _classify_exposure_burst(
+                burst_entries, min_photos=exposure_bracket_min_photos
+            ),
+            _classify_focus_burst(burst_entries),
+        )
+        verdict, burst_reasons = _combine_burst_classifications(
+            exposure_result, focus_result
+        )
+        for burst_entry in burst_entries:
+            burst_entry.bracket_verdict, burst_entry.review_reasons = (
+                verdict,
+                burst_reasons,
+            )
+    disjoint_groups, phash_links = merge_bursts_by_phash(
+        manifest, disjoint_groups, time_bursts, hamming_threshold=hamming_threshold
+    )
+    sorted_groups = assign_groups(manifest, disjoint_groups, phash_links)
+    group_summaries: list[GroupSummary] = []
+    for group_id, member_indices in enumerate(sorted_groups):
+        group_entries = [manifest[idx] for idx in member_indices]
+        margin = _compute_sharpness_margin(group_entries)
+        is_close_margin = margin is not None and margin <= sharpness_margin_threshold
+        for g_entry in group_entries:
+            if is_close_margin:
+                g_entry.review_reasons = g_entry.review_reasons | {
+                    ReviewReason.SHARPNESS_MARGIN
+                }
+            g_entry.review_reason = _select_primary_review_reason(
+                g_entry.review_reasons
+            )
+        bracket_verdicts = tuple(
+            dict.fromkeys(
+                entry.bracket_verdict
+                for entry in group_entries
+                if entry.bracket_verdict is not None
+            )
+        )
+        group_reasons = frozenset(
+            reason for entry in group_entries for reason in entry.review_reasons
+        )
+        group_summaries.append(
+            GroupSummary(
+                group_id=group_id,
+                basis=group_entries[0].group_basis,
+                member_indices=tuple(member_indices),
+                bracket_verdicts=bracket_verdicts,
+                review_reasons=group_reasons,
+                primary_review_reason=_select_primary_review_reason(group_reasons),
+                sharpness_margin=margin,
+            )
+        )
+    return ClusterSummary(
+        groups=tuple(group_summaries),
+        phash_links=tuple(phash_links),
+    )
 
 
 def sort_manifest(manifest: list[ManifestEntry]) -> list[tuple[int, ManifestEntry]]:
@@ -153,6 +254,59 @@ class _ExposureExifSummary:
     any_exposure_exif: bool
 
 
+def _reset_clustering_fields(entry: ManifestEntry) -> None:
+    entry.group_id = None
+    entry.group_basis = None
+    entry.bracket_verdict = None
+    entry.review_reason = None
+    entry.review_reasons = frozenset()
+
+
+def _select_primary_review_reason(
+    reasons: Iterable[ReviewReason],
+) -> ReviewReason | None:
+    reasons_set = set(reasons)
+    for reason in REVIEW_REASON_PRECEDENCE:
+        if reason in reasons_set:
+            return reason
+    return None
+
+
+def _compute_sharpness_margin(entries: Sequence[ManifestEntry]) -> float | None:
+    valid = [
+        entry.sharpness
+        for entry in entries
+        if entry.sharpness is not None
+        and math.isfinite(entry.sharpness)
+        and entry.sharpness >= 0
+    ]
+    if len(valid) < 2:
+        return None
+    best, second = sorted(valid, reverse=True)[:2]
+    if best <= 0:
+        return None
+    return (best - second) / best
+
+
+def _combine_burst_classifications(
+    exposure_result: tuple[BracketVerdict | None, ReviewReason | None],
+    focus_result: tuple[BracketVerdict | None, ReviewReason | None],
+) -> tuple[BracketVerdict | None, frozenset[ReviewReason]]:
+    review_reasons: set[ReviewReason] = set()
+    exposure_verdict, exposure_reason = exposure_result
+    focus_verdict, focus_reason = focus_result
+    if exposure_reason is not None:
+        review_reasons.add(exposure_reason)
+    if focus_reason is not None:
+        review_reasons.add(focus_reason)
+    if exposure_verdict is not None and focus_verdict is not None:
+        return (None, frozenset(review_reasons | {ReviewReason.BEHAVIOR_INCONCLUSIVE}))
+    verdict = exposure_verdict or focus_verdict
+    if verdict is not None and review_reasons:
+        return None, frozenset(review_reasons)
+    return verdict, frozenset(review_reasons)
+
+
 def _has_flat_sharpness(
     entries: list[ManifestEntry],
     *,
@@ -220,7 +374,12 @@ def _classify_exposure_burst(
             return None, ReviewReason.NEAR_BRACKET_2FRAME
         return None, None
     if len(entries) < min_photos:
-        return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+        has_distinct_ev = (
+            ev_values is not None and max(ev_values) - min(ev_values) >= 0.3
+        )
+        if exif.any_exposure_exif or has_distinct_ev:
+            return None, ReviewReason.BEHAVIOR_INCONCLUSIVE
+        return None, None
     has_ladder = (
         ev_source is not None
         and ev_values is not None

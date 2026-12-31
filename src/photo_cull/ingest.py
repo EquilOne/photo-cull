@@ -85,6 +85,7 @@ class ManifestEntry:
     preview_near_white_fraction: float | None = None
     review_flags: frozenset[ReviewFlag] | None = frozenset()
     review_reason: ReviewReason | None = None
+    review_reasons: frozenset[ReviewReason] = frozenset()
     score_status: ScoreStatus | None = None
     sharpness: float | None = None
     # Lesson 5: 3×3 grid, row-major.
